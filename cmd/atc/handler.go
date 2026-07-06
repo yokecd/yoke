@@ -283,7 +283,7 @@ func Handler(params HandlerParams) http.Handler {
 		}
 
 		takeoffParams := yoke.TakeoffParams{
-			Release:        atc.ReleaseName(&cr),
+			Release:        internal.ResourceRef(&cr),
 			Namespace:      cmp.Or(cr.GetNamespace(), "default"),
 			Checksum:       airway.Spec.WasmURLs.FlightChecksum,
 			CrossNamespace: airway.Spec.Template.Scope == apiextv1.ClusterScoped,

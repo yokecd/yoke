@@ -10,7 +10,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/yokecd/yoke/internal/atc"
+	"github.com/yokecd/yoke/internal"
 )
 
 type ReadyResource struct {
@@ -69,7 +69,7 @@ func MakeResourcesView(params MakeResourcesViewParams) ResourcesView {
 			Refresh: &RefreshConfig{
 				Func: func() tea.Msg {
 					return ExecMsg(func(c Commands) tea.Cmd {
-						return c.GetRevisionResources(atc.ReleaseName(&params.Flight), params.Flight.GetNamespace())
+						return c.GetRevisionResources(internal.ResourceRef(&params.Flight), params.Flight.GetNamespace())
 					})
 				},
 			},
@@ -111,7 +111,7 @@ func MakeResourcesView(params MakeResourcesViewParams) ResourcesView {
 								},
 								Cmd: func() tea.Msg {
 									return ExecMsg(func(cmds Commands) tea.Cmd {
-										return cmds.GetRevisionResources(atc.ReleaseName(&params.Flight), params.Flight.GetNamespace())
+										return cmds.GetRevisionResources(internal.ResourceRef(&params.Flight), params.Flight.GetNamespace())
 									})
 								},
 								Desc: "view release",

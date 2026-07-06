@@ -57,9 +57,9 @@ func TestSchematicsCMD(t *testing.T) {
 	_, _ = io.WriteString(mainDotGo, `package main
 
 import (
-	"flag"
-	"fmt"
-	"os"
+				"flag"
+				"fmt"
+				"os"
 )
 
 func main() {

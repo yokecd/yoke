@@ -38,7 +38,6 @@ import (
 	backendv1 "github.com/yokecd/yoke/cmd/atc/internal/testing/apis/backend/v1"
 	backendv2 "github.com/yokecd/yoke/cmd/atc/internal/testing/apis/backend/v2"
 	"github.com/yokecd/yoke/internal"
-	"github.com/yokecd/yoke/internal/atc"
 	"github.com/yokecd/yoke/internal/home"
 	"github.com/yokecd/yoke/internal/k8s"
 	"github.com/yokecd/yoke/internal/testutils"
@@ -1254,7 +1253,7 @@ func TestHistoryCap(t *testing.T) {
 		)
 	}
 
-	release, err := client.GetRelease(ctx, atc.ReleaseName(backend), "default")
+	release, err := client.GetRelease(ctx, internal.ResourceRef(backend), "default")
 	require.NoError(t, err)
 	require.Len(t, release.History, 2)
 
@@ -1357,7 +1356,7 @@ func TestHistoryCap(t *testing.T) {
 		"expected to see updated label",
 	)
 
-	release, err = client.GetRelease(ctx, atc.ReleaseName(backend), "default")
+	release, err = client.GetRelease(ctx, internal.ResourceRef(backend), "default")
 	require.NoError(t, err)
 	require.Len(t, release.History, 3)
 }
@@ -2926,7 +2925,7 @@ func TestPruning(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	expectedOwner := "default/examples.com.Test.test"
+	expectedOwner := "default//Test.examples.com:test"
 
 	testutils.EventuallyNoErrorf(
 		t,
