@@ -19,7 +19,8 @@ func TestFlightResourceValidation(t *testing.T) {
 	var commander yoke.Commander
 
 	err := commander.Takeoff(t.Context(), yoke.TakeoffParams{
-		Release: "foobar",
+		Release:        "foobar",
+		CrossNamespace: true,
 		Flight: yoke.FlightParams{
 			Input: internal.JSONReader(flight.Resources{
 				&corev1.ConfigMap{
@@ -34,10 +35,17 @@ func TestFlightResourceValidation(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", 256)},
 					Data:       map[string]string{},
 				},
+				&corev1.ConfigMap{
+					APIVersion: "v1",
+					Kind:       "ConfigMap",
+					ObjectMeta: metav1.ObjectMeta{Name: "ns-test", Namespace: "foo.bar"},
+					Data:       map[string]string{},
+				},
 			}),
 		},
 	})
 	require.True(t, internal.IsValidationErr(err), "error was unexpected not a validation error", err)
 	require.ErrorContains(t, err, "../../.aws/credentials: invalid .metadata.name: a lowercase RFC 1123 subdomain must")
 	require.ErrorContains(t, err, "aaaaaa: invalid .metadata.name: must be no more than 253 characters")
+	require.ErrorContains(t, err, "ns-test: invalid .metadata.namespace: must not contain dots", err.Error())
 }
