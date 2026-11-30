@@ -1,11 +1,15 @@
 package internal
 
 import (
+	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 
+	"github.com/davidmdm/x/xerr"
+	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -177,4 +181,26 @@ func ParseRef(ref string) (ns, gk, name string) {
 	}
 	gk, name, _ = strings.Cut(rest, ":")
 	return
+}
+
+func Validate(resource *unstructured.Unstructured) error {
+	if resource == nil {
+		return fmt.Errorf("resource is nil")
+	}
+	errs := make([]error, 0, 2)
+	if err := multiMessageAsErr(validation.NameIsDNSSubdomain(resource.GetName(), false)); err != nil {
+		errs = append(errs, fmt.Errorf("invalid .metadata.name: %v", err))
+	}
+	if err := multiMessageAsErr(validation.NameIsDNSLabel(cmp.Or(resource.GetNamespace(), "default"), false)); err != nil {
+		errs = append(errs, fmt.Errorf("invalid .metadata.namespace: %v", err))
+	}
+	return xerr.Join(errs...)
+}
+
+func multiMessageAsErr(msgs []string) error {
+	errs := make([]error, len(msgs))
+	for i, msg := range msgs {
+		errs[i] = errors.New(msg)
+	}
+	return xerr.Join(errs...)
 }
