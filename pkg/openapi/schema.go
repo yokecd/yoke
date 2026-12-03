@@ -45,7 +45,7 @@ func generateSchema(typ reflect.Type, top bool, cache typeCache) *apiext.JSONSch
 	// This prevents all trees from having the same history.
 	cache = maps.Clone(cache)
 
-	if value, ok := reflect.New(typ).Elem().Interface().(OpenAPISchemer); ok {
+	if value, ok := reflect.TypeAssert[OpenAPISchemer](reflect.New(typ).Elem()); ok {
 		return value.OpenAPISchema()
 	}
 
@@ -86,7 +86,6 @@ func generateSchema(typ reflect.Type, top bool, cache typeCache) *apiext.JSONSch
 		return &apiext.JSONSchemaProps{Type: "boolean"}
 	case reflect.Interface:
 		return &apiext.JSONSchemaProps{
-			Type:                   "object",
 			XPreserveUnknownFields: new(true),
 		}
 	case reflect.Map:

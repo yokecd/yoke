@@ -38,6 +38,7 @@ func TestGenerateSchema(t *testing.T) {
 		Map             map[string]any     `json:"map"`
 		IntOrString     intstr.IntOrString `json:"intOrString,omitzero"`
 		Quantity        resource.Quantity  `json:"quantity,omitzero"`
+		Anything        any                `json:"anything,omitempty"`
 	}
 
 	require.EqualValues(
@@ -100,6 +101,9 @@ func TestGenerateSchema(t *testing.T) {
 				"quantity": {
 					XIntOrString: true,
 					Pattern:      `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+				},
+				"anything": {
+					XPreserveUnknownFields: new(true),
 				},
 			},
 			Required: []string{"name", "age", "active", "choice", "rule", "map"},
