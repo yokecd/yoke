@@ -1259,7 +1259,6 @@ func TestHistoryCap(t *testing.T) {
 			30*time.Second,
 			"expected to see updated label",
 		)
-
 	}
 
 	release, err := client.GetRelease(ctx, atc.ReleaseName(backend), "default")
@@ -3131,7 +3130,7 @@ func TestOverridePermissions(t *testing.T) {
 	saClient, err := k8s.NewClient(restCfg, "")
 	require.NoError(t, err)
 
-	ctx := internal.WithDebugFlag(context.Background(), func(value bool) *bool { return &value }(true))
+	ctx := internal.WithDebugFlag(t.Context(), new(true))
 
 	commander := yoke.FromK8Client(client)
 
@@ -3162,6 +3161,14 @@ func TestOverridePermissions(t *testing.T) {
 								Name:    "v1",
 								Served:  true,
 								Storage: true,
+								Schema: &apiextv1.CustomResourceValidation{
+									OpenAPIV3Schema: openapi.SchemaFor[backendv1.Backend](),
+								},
+							},
+							{
+								Name:    "v1alpha1",
+								Served:  true,
+								Storage: false,
 								Schema: &apiextv1.CustomResourceValidation{
 									OpenAPIV3Schema: openapi.SchemaFor[backendv1.Backend](),
 								},
@@ -3212,7 +3219,7 @@ func TestOverridePermissions(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	beIntf := saClient.Dynamic.
+	backendv1Intf := saClient.Dynamic.
 		Resource(schema.GroupVersionResource{
 			Group:    "examples.com",
 			Version:  "v1",
@@ -3220,21 +3227,41 @@ func TestOverridePermissions(t *testing.T) {
 		}).
 		Namespace("default")
 
-	_, err = beIntf.Create(ctx, be, metav1.CreateOptions{})
+	_, err = backendv1Intf.Create(ctx, be, metav1.CreateOptions{})
 	require.ErrorContains(t, err, `admission webhook "backends.examples.com" denied the request: user does not have permissions to create or update override annotations`)
 
 	be.SetAnnotations(map[string]string{})
 
-	be, err = beIntf.Create(ctx, be, metav1.CreateOptions{})
+	be, err = backendv1Intf.Create(ctx, be, metav1.CreateOptions{})
 	require.NoError(t, err)
 
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		resource, err := beIntf.Get(context.Background(), be.GetName(), metav1.GetOptions{})
+		resource, err := backendv1Intf.Get(context.Background(), be.GetName(), metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
 		resource.SetAnnotations(map[string]string{flight.AnnotationOverrideMode: string(v1alpha1.AirwayModeDynamic)})
-		_, err = beIntf.Update(context.Background(), resource, metav1.UpdateOptions{})
+		_, err = backendv1Intf.Update(context.Background(), resource, metav1.UpdateOptions{})
+		return err
+	})
+	require.ErrorContains(t, err, `admission webhook "backends.examples.com" denied the request: user does not have permissions to create or update override annotations`)
+
+	backendv1alpha1Intf := saClient.Dynamic.
+		Resource(schema.GroupVersionResource{
+			Group:    "examples.com",
+			Version:  "v1alpha1",
+			Resource: "backends",
+		}).
+		Namespace("default")
+
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		resource, err := backendv1alpha1Intf.Get(context.Background(), be.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		resource.SetAPIVersion("examples.com/v1alpha1")
+		resource.SetAnnotations(map[string]string{flight.AnnotationOverrideMode: string(v1alpha1.AirwayModeDynamic)})
+		_, err = backendv1alpha1Intf.Update(context.Background(), resource, metav1.UpdateOptions{})
 		return err
 	})
 	require.ErrorContains(t, err, `admission webhook "backends.examples.com" denied the request: user does not have permissions to create or update override annotations`)

@@ -321,6 +321,9 @@ func (atc atc) InstanceReconciler(params InstanceReconcilerParams) ctrl.Funcs {
 		}
 
 		if overrideURL, _, _ := unstructured.NestedString(resource.Object, "metadata", "annotations", flight.AnnotationOverrideFlight); overrideURL != "" {
+			if err := atc.moduleCache.ValidateURL(overrideURL); err != nil {
+				return ctrl.Result{}, err
+			}
 			ctrl.Logger(ctx).Warn("using override module", "url", overrideURL)
 			// Simply set the override URL as the flight path and let yoke load and execute the wasm module as if called from the command line.
 			// We do not want to manually compile the module here or cache it, since this feature is for overrides that will be most often used in testing;
