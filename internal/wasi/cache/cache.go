@@ -133,13 +133,20 @@ type FromURLParams struct {
 	Attrs    ModuleAttrs
 }
 
+func (cache *ModuleCache) ValidateURL(url string) error {
+	if !cache.Globs.Match(url) {
+		return ErrDisallowedModule(fmt.Sprintf("module %q not allowed", url))
+	}
+	return nil
+}
+
 func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*wasi.Module, error) {
 	if mod := cache.pullFromCache(params.URL, params.Attrs); mod != nil {
 		return mod, nil
 	}
 
-	if !cache.Globs.Match(params.URL) {
-		return nil, ErrDisallowedModule(fmt.Sprintf("module %q not allowed", params.URL))
+	if err := cache.ValidateURL(params.URL); err != nil {
+		return nil, err
 	}
 
 	mutex, _ := cache.paths.LoadOrStore(params.URL, new(sync.Mutex))
