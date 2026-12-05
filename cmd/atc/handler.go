@@ -66,7 +66,6 @@ func Handler(params HandlerParams) http.Handler {
 		if err != nil {
 			http.Error(w, "failed to find airway defintion", http.StatusInternalServerError)
 			return
-
 		}
 
 		converter, err := params.Cache.FromURL(
@@ -322,11 +321,11 @@ func Handler(params HandlerParams) http.Handler {
 
 		if overrideURL, _, _ := unstructured.NestedString(cr.Object, "metadata", "annotations", flight.AnnotationOverrideFlight); overrideURL != "" {
 			xhttp.AddRequestAttrs(r.Context(), slog.Group("overrides", "flight", overrideURL))
-			if !params.Cache.Globs.Match(overrideURL) {
+			if err := params.Cache.ValidateURL(overrideURL); err != nil {
 				failReview(&review, metav1.Status{
 					Status:  metav1.StatusFailure,
 					Reason:  metav1.StatusReasonForbidden,
-					Message: fmt.Sprintf("module %q not allowed", overrideURL),
+					Message: err.Error(),
 				})
 				return
 			}

@@ -318,7 +318,7 @@ func (atc atc) Reconcile(ctx context.Context, event ctrl.Event) (result ctrl.Res
 				},
 				SideEffects:             ptr.To(admissionregistrationv1.SideEffectClassNone),
 				AdmissionReviewVersions: []string{"v1"},
-				MatchPolicy:             ptr.To(admissionregistrationv1.Exact),
+				MatchPolicy:             ptr.To(admissionregistrationv1.Equivalent),
 				MatchConditions: []admissionregistrationv1.MatchCondition{
 					{
 						Name: "not-atc-service-account",

@@ -31,18 +31,18 @@ type ModuleCache struct {
 	mods  *xsync.Map[string, *CachedModule]
 	paths *xsync.Map[string, *sync.Mutex]
 
-	fsRoot string
-	Globs  internal.Globs
-	Keys   xcrypto.PublicKeySet
+	fsRoot    string
+	AllowList internal.Globs
+	Keys      xcrypto.PublicKeySet
 }
 
 func NewModuleCache(fsRoot string, globs internal.Globs, keys xcrypto.PublicKeySet) *ModuleCache {
 	return &ModuleCache{
-		mods:   new(xsync.Map[string, *CachedModule]),
-		paths:  new(xsync.Map[string, *sync.Mutex]),
-		fsRoot: fsRoot,
-		Globs:  globs,
-		Keys:   keys,
+		mods:      new(xsync.Map[string, *CachedModule]),
+		paths:     new(xsync.Map[string, *sync.Mutex]),
+		fsRoot:    fsRoot,
+		AllowList: globs,
+		Keys:      keys,
 	}
 }
 
@@ -133,13 +133,20 @@ type FromURLParams struct {
 	Attrs    ModuleAttrs
 }
 
+func (cache *ModuleCache) ValidateURL(url string) error {
+	if !cache.AllowList.Match(url) {
+		return ErrDisallowedModule(fmt.Sprintf("module %q not allowed", url))
+	}
+	return nil
+}
+
 func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*wasi.Module, error) {
 	if mod := cache.pullFromCache(params.URL, params.Attrs); mod != nil {
 		return mod, nil
 	}
 
-	if !cache.Globs.Match(params.URL) {
-		return nil, ErrDisallowedModule(fmt.Sprintf("module %q not allowed", params.URL))
+	if err := cache.ValidateURL(params.URL); err != nil {
+		return nil, err
 	}
 
 	mutex, _ := cache.paths.LoadOrStore(params.URL, new(sync.Mutex))
@@ -162,7 +169,7 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*w
 		}
 	}
 
-	if len(cache.Keys) > 0 && (len(cache.Globs) == 0 || !cache.Globs.Match(params.URL)) {
+	if len(cache.Keys) > 0 && (len(cache.AllowList) == 0 || !cache.AllowList.Match(params.URL)) {
 		if err := xcrypto.VerifyModule(cache.Keys, wasm); err != nil {
 			return nil, fmt.Errorf("failed to verify module: %w", err)
 		}
