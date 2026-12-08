@@ -127,7 +127,6 @@ func TestPluginServer(t *testing.T) {
 			break
 		}
 		logs = append(logs, log)
-
 	}
 
 	require.Len(t, logs, 3)

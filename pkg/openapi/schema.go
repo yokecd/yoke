@@ -262,7 +262,6 @@ func generateSchema(typ reflect.Type, top bool, cache typeCache) *apiext.JSONSch
 				case reflect.String:
 					fv.SetString(tag)
 				}
-
 			}
 
 			schema.Properties[key] = *fieldSchema

@@ -78,7 +78,6 @@ func (view YamlView) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return view, nil
 			}
 		}
-
 	}
 
 	var cmds []tea.Cmd

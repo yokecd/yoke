@@ -382,7 +382,7 @@ func (atc atc) Reconcile(ctx context.Context, event ctrl.Event) (result ctrl.Res
 		States:  atc.flightStates,
 	}
 
-	if err := ctrl.Inst(ctx).Register(ctrl.Entry{
+	if err := ctrl.Inst(ctx).Register(ctx, ctrl.Entry{
 		GroupKind: flightGK,
 		Funcs:     atc.InstanceReconciler(reconcilerParams),
 	}); err != nil {

@@ -30,16 +30,18 @@ import (
 	"github.com/yokecd/yoke/pkg/k8s"
 )
 
-type eventMeta struct {
-	attempts int
-}
-type Event struct {
-	Name      string
-	Namespace string
-	schema.GroupKind
+type (
+	eventMeta struct {
+		attempts int
+	}
+	Event struct {
+		Name      string
+		Namespace string
+		schema.GroupKind
 
-	meta eventMeta
-}
+		meta eventMeta
+	}
+)
 
 func (evt Event) WithoutMeta() Event {
 	return Event{
@@ -64,6 +66,7 @@ type gkstate struct {
 	handler  HandleFunc
 	lister   kcache.GenericLister
 	filter   func(Event) bool
+	factory  dynamicinformer.DynamicSharedInformerFactory
 	shutdown func()
 }
 
@@ -98,19 +101,20 @@ type Entry struct {
 	GroupKind  schema.GroupKind
 	Filter     func(event Event) bool
 	Forwarders []schema.GroupKind
+	SyncCache  bool
 }
 
-func (instance *Instance) Register(entries ...Entry) error {
+func (instance *Instance) Register(ctx context.Context, entries ...Entry) error {
 	var errs []error
 	for _, entry := range entries {
-		if err := instance.register(entry); err != nil {
+		if err := instance.register(ctx, entry); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", entry.GroupKind, err))
 		}
 	}
 	return xerr.JoinOrdered(errs...)
 }
 
-func (instance *Instance) register(entry Entry) error {
+func (instance *Instance) register(ctx context.Context, entry Entry) error {
 	instance.Client.Mapper.Reset()
 
 	mapping, err := instance.Client.Mapper.RESTMapping(entry.GroupKind)
@@ -197,16 +201,30 @@ func (instance *Instance) register(entry Entry) error {
 		}
 	}
 
-	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(ctx)
 
-	factory.Start(done)
+	factory.Start(ctx.Done())
+	if entry.SyncCache {
+		factory.WaitForCacheSync(ctx.Done())
+		for gk, synced := range factory.WaitForCacheSync(ctx.Done()) {
+			if logger := instance.Logger; logger != nil {
+				logger.Info("finished syncing cache", "groupResource", gk.GroupResource().String(), "synced", synced)
+			}
+		}
+	}
+
+	if err := context.Cause(ctx); err != nil {
+		cancel()
+		return err
+	}
 
 	instance.gks.Store(
 		entry.GroupKind,
 		gkstate{
+			factory: factory,
 			handler: entry.Handler,
 			shutdown: sync.OnceFunc(func() {
-				close(done)
+				cancel()
 				factory.Shutdown()
 				instance.gks.Delete(entry.GroupKind)
 				if teardown := entry.Teardown; teardown != nil {
@@ -219,6 +237,21 @@ func (instance *Instance) register(entry Entry) error {
 	)
 
 	return nil
+}
+
+func (instance *Instance) SyncAllCache(ctx context.Context) error {
+	var wg sync.WaitGroup
+	for state := range instance.gks.Values() {
+		wg.Go(func() {
+			for gk, synced := range state.factory.WaitForCacheSync(ctx.Done()) {
+				if logger := instance.Logger; logger != nil {
+					logger.Info("finished syncing cache", "groupResource", gk.GroupResource().String(), "synced", synced)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return context.Cause(ctx)
 }
 
 func (instance *Instance) ShutdownGK(gk schema.GroupKind) {
