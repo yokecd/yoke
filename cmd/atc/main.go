@@ -112,13 +112,11 @@ func run() (err error) {
 		Concurrency: max(cfg.Concurrency, 1),
 	})
 	if err := controller.Register(
+		ctx,
 		ctrl.Entry{
-			GroupKind: schema.GroupKind{Group: "yoke.cd", Kind: v1alpha1.KindAirway},
-			Forwarders: []schema.GroupKind{{
-				Group: "apiextensions.k8s.io",
-				Kind:  "CustomResourceDefinition",
-			}},
-			Funcs: atc.GetAirwayReconciler(cfg.Service, moduleCache, eventDispatcher, flightStates),
+			GroupKind:  schema.GroupKind{Group: "yoke.cd", Kind: v1alpha1.KindAirway},
+			Forwarders: []schema.GroupKind{{Group: "apiextensions.k8s.io", Kind: "CustomResourceDefinition"}},
+			Funcs:      atc.GetAirwayReconciler(cfg.Service, moduleCache, eventDispatcher, flightStates),
 		},
 		ctrl.Entry{
 			GroupKind: schema.GroupKind{Group: "yoke.cd", Kind: v1alpha1.KindFlight},

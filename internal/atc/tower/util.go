@@ -64,7 +64,6 @@ func (items HeaderActionItems) String() string {
 		if length := len(item.Key) + 2; length > maxKeyLen {
 			maxKeyLen = length
 		}
-
 	}
 
 	keys = lipgloss.NewStyle().Width(maxKeyLen + 2).Foreground(lipgloss.Color("#7266ee")).Render(keys)

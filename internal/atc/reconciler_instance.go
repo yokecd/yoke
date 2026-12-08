@@ -269,7 +269,6 @@ func (atc atc) InstanceReconciler(params InstanceReconcilerParams) ctrl.Funcs {
 				resource = updated
 				return nil
 			}); err != nil {
-
 				if kerrors.IsNotFound(err) {
 					return
 				}
