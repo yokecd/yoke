@@ -11,8 +11,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/davidmdm/conf"
@@ -33,12 +33,14 @@ import (
 
 type Config struct {
 	CacheFS                string
+	MaxConcurrency         int
 	ModuleAllowList        internal.Globs
 	ModuleVerificationKeys xcrypto.PublicKeySet
 }
 
 func ConfigFromEnv() (cfg Config) {
 	conf.Environ.Var(&cfg.CacheFS, "YOKECD_CACHE_FS", conf.Default(os.TempDir()))
+	conf.Environ.Var(&cfg.MaxConcurrency, "YOKECD_MAX_CONCURRENCY", conf.Default(max(runtime.GOMAXPROCS(0), 4)))
 	conf.Environ.Var(&cfg.ModuleAllowList, "MODULE_ALLOW_LIST")
 
 	var verificationKeyPath string
@@ -72,33 +74,20 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	logger.Info(
 		"debug config",
 		"cacheFS", cfg.CacheFS,
+		"maxConcurrency", cfg.MaxConcurrency,
 		"addr", addr,
 	)
 
-	restCfg, err := func() (*rest.Config, error) {
-		restcfg, err := rest.InClusterConfig()
-		if err != nil {
-			if !errors.Is(err, rest.ErrNotInCluster) {
-				return nil, fmt.Errorf("failed to load kubernetes in-cluster config: %w", err)
-			}
-			restcfg, err = clientcmd.BuildConfigFromFlags("", home.Kubeconfig)
-		}
-		return restcfg, err
-	}()
+	client, err := NewClient()
 	if err != nil {
-		return fmt.Errorf("failed to get kubernetes config: %w", err)
-	}
-
-	client, err := k8s.NewClient(restCfg, "")
-	if err != nil {
-		return fmt.Errorf("failed to create kubernetes client: %w", err)
+		return err
 	}
 
 	mods := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys)
 
 	svr := http.Server{
 		Addr:    addr,
-		Handler: Handler(mods, logger, client),
+		Handler: Handler(mods, logger, client, NewLimiter(cfg.MaxConcurrency)),
 	}
 
 	serverErr := make(chan error, 1)
@@ -125,10 +114,23 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	return svr.Shutdown(ctx)
 }
 
-type Mod struct {
-	sync.RWMutex
-	Deadline time.Time
-	Instance *wasi.Module
+// NewClient uses the in-cluster config, falling back to the local kubeconfig.
+func NewClient() (*k8s.Client, error) {
+	restCfg, err := rest.InClusterConfig()
+	if err != nil {
+		if !errors.Is(err, rest.ErrNotInCluster) {
+			return nil, fmt.Errorf("failed to load kubernetes in-cluster config: %w", err)
+		}
+		if restCfg, err = clientcmd.BuildConfigFromFlags("", home.Kubeconfig); err != nil {
+			return nil, fmt.Errorf("failed to get kubernetes config: %w", err)
+		}
+	}
+
+	client, err := k8s.NewClient(restCfg, "")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
+	}
+	return client, nil
 }
 
 type ExecuteReq struct {
@@ -152,59 +154,59 @@ type ExecResponse struct {
 	Stderr string
 }
 
-func Handler(mods *cache.ModuleCache, logger *slog.Logger, client *k8s.Client) http.Handler {
+// Limiter bounds concurrent flight evaluations. A nil Limiter is unlimited.
+type Limiter chan struct{}
+
+// NewLimiter returns a Limiter allowing n concurrent evaluations; n <= 0 means unlimited.
+func NewLimiter(n int) Limiter {
+	if n <= 0 {
+		return nil
+	}
+	return make(Limiter, n)
+}
+
+// Acquire blocks until a slot is free or ctx ends. The returned release must be called exactly once.
+func (l Limiter) Acquire(ctx context.Context) (release func(), err error) {
+	if l == nil {
+		return func() {}, nil
+	}
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+// Handler serves module executions. limiter bounds in-flight executions; nil is unlimited.
+func Handler(mods *cache.ModuleCache, logger *slog.Logger, client *k8s.Client, limiter Limiter) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /memstats", xhttp.MemStatHandler)
 
+	// Host functions carry no per-request state (cluster access is read from the context), so build them once.
+	hostFuncs := host.BuildFunctionMap(client)
+
 	mux.HandleFunc("POST /exec", func(w http.ResponseWriter, r *http.Request) {
+		release, err := limiter.Acquire(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		defer release()
+
 		var ex ExecuteReq
 		if err := json.NewDecoder(r.Body).Decode(&ex); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
-		mod, err := func() (*wasi.Module, error) {
-			attrs := cache.ModuleAttrs{
-				MaxMemoryMib:    ex.MaxMemoryMib,
-				HostFunctionMap: host.BuildFunctionMap(client),
-			}
-			if len(ex.Source) > 0 {
-				return mods.FromSource(r.Context(), ex.Source, attrs)
-			}
-			return mods.FromURL(
-				r.Context(),
-				cache.FromURLParams{
-					URL:      ex.Path,
-					Checksum: cmp.Or(ex.Checksum, internal.ChecksumFromPath(ex.Path)),
-					Insecure: ex.Insecure,
-					Attrs:    attrs,
-				},
-			)
-		}()
+		output, err := Eval(r.Context(), mods, client, hostFuncs, ex)
 		if err != nil {
 			if cache.IsDisallowedModuleError(err) {
 				http.Error(w, err.Error(), http.StatusForbidden)
 				return
 			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		output, err := yoke.EvalFlight(r.Context(), yoke.EvalParams{
-			Client:        client,
-			ClusterAccess: ex.ClusterAccess,
-			Release:       ex.Release,
-			Namespace:     ex.Namespace,
-			Flight: yoke.FlightParams{
-				Module:  yoke.Module{Instance: mod},
-				Args:    ex.Args,
-				Env:     ex.Env,
-				Input:   strings.NewReader(ex.Input),
-				Timeout: ex.Timeout,
-			},
-		})
-		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -225,6 +227,47 @@ func Handler(mods *cache.ModuleCache, logger *slog.Logger, client *k8s.Client) h
 	handler = xhttp.WithRecover(handler)
 
 	return handler
+}
+
+// Eval loads the requested module from the cache and evaluates the flight.
+// Errors for modules rejected by the allow list satisfy cache.IsDisallowedModuleError.
+func Eval(ctx context.Context, mods *cache.ModuleCache, client *k8s.Client, hostFuncs map[string]any, ex ExecuteReq) ([]byte, error) {
+	attrs := cache.ModuleAttrs{
+		MaxMemoryMib:    ex.MaxMemoryMib,
+		HostFunctionMap: hostFuncs,
+	}
+
+	mod, err := func() (*wasi.Module, error) {
+		if len(ex.Source) > 0 {
+			return mods.FromSource(ctx, ex.Source, attrs)
+		}
+		return mods.FromURL(
+			ctx,
+			cache.FromURLParams{
+				URL:      ex.Path,
+				Checksum: cmp.Or(ex.Checksum, internal.ChecksumFromPath(ex.Path)),
+				Insecure: ex.Insecure,
+				Attrs:    attrs,
+			},
+		)
+	}()
+	if err != nil {
+		return nil, err
+	}
+
+	return yoke.EvalFlight(ctx, yoke.EvalParams{
+		Client:        client,
+		ClusterAccess: ex.ClusterAccess,
+		Release:       ex.Release,
+		Namespace:     ex.Namespace,
+		Flight: yoke.FlightParams{
+			Module:  yoke.Module{Instance: mod},
+			Args:    ex.Args,
+			Env:     ex.Env,
+			Input:   strings.NewReader(ex.Input),
+			Timeout: ex.Timeout,
+		},
+	})
 }
 
 func Exec(ctx context.Context, ex ExecuteReq) (json.RawMessage, error) {
