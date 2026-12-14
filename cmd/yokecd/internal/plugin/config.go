@@ -241,17 +241,6 @@ type Config struct {
 	Env         map[string]string
 }
 
-// ConfigFromEnv builds the config from the process environment (CLI mode, invoked by argocd-cmp-server).
-func ConfigFromEnv() (Config, error) {
-	env := map[string]string{}
-	for _, e := range os.Environ() {
-		if k, v, ok := strings.Cut(e, "="); ok {
-			env[k] = v
-		}
-	}
-	return ConfigFromMap(env, os.ReadFile)
-}
-
 // ConfigFromMap builds the config from an explicit environment, without touching process-global state.
 func ConfigFromMap(env map[string]string, readFile func(string) ([]byte, error)) (cfg Config, err error) {
 	cfg.Env = map[string]string{}

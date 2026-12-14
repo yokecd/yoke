@@ -3,7 +3,6 @@ package cmp
 import (
 	"archive/tar"
 	"bytes"
-	"cmp"
 	"compress/gzip"
 	"context"
 	"fmt"
@@ -18,7 +17,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// benchRepo returns a tgz of a real ArgoCD monorepo when available (YOKECD_BENCH_REPO, default below),
+// benchRepo returns a tgz of a real ArgoCD monorepo when YOKECD_BENCH_REPO is set,
 // otherwise a generated tree of the same shape (1,559 files, ~12 MB). It also returns the last regular file
 // in the archive, the worst case for the selective scan.
 func benchRepo(b *testing.B) (tgz []byte, last string, files int) {
@@ -37,8 +36,7 @@ func benchRepo(b *testing.B) (tgz []byte, last string, files int) {
 		last, files = name, files+1
 	}
 
-	root := cmp.Or(os.Getenv("YOKECD_BENCH_REPO"), "/home/brbik/github/prorocketeers/argo-repo-rock8cloud")
-	if _, err := os.Stat(root); err == nil {
+	if root := os.Getenv("YOKECD_BENCH_REPO"); root != "" {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err

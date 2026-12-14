@@ -1,6 +1,6 @@
-// Package cmp implements ArgoCD's ConfigManagementPluginService natively, replacing argocd-cmp-server.
-// Instead of extracting the whole repository to disk and fork/exec-ing yokecd per application, it reads only
-// the files the application needs straight out of the stream and evaluates flights in-process.
+// Package cmp implements ArgoCD's ConfigManagementPluginService natively, as the yokecd repo-server sidecar.
+// Unlike the generic argocd-cmp-server, which extracts the whole repository to disk and fork/execs a plugin per
+// application, it reads only the files the application needs straight out of the stream and evaluates flights in-process.
 package cmp
 
 import (
@@ -15,20 +15,23 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"time"
 
+	"github.com/davidmdm/conf"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 
 	"github.com/yokecd/yoke/cmd/yokecd/internal/plugin"
-	"github.com/yokecd/yoke/cmd/yokecd/internal/svr"
+	"github.com/yokecd/yoke/internal"
 	"github.com/yokecd/yoke/internal/k8s"
 	"github.com/yokecd/yoke/internal/wasi/cache"
 	"github.com/yokecd/yoke/internal/wasi/host"
+	"github.com/yokecd/yoke/internal/xcrypto"
 	"github.com/yokecd/yoke/internal/xhttp"
 )
 
@@ -36,30 +39,45 @@ import (
 const deadlineMargin = 100 * time.Millisecond
 
 type Config struct {
-	SocketPath string
-	Addr       string
-	Namespace  string
-	Svr        svr.Config
+	SocketPath             string
+	Addr                   string
+	Namespace              string
+	CacheFS                string
+	MaxConcurrency         int
+	ModuleAllowList        internal.Globs
+	ModuleVerificationKeys xcrypto.PublicKeySet
 }
 
-func ConfigFromEnv() Config {
-	return Config{
-		SocketPath: filepath.Join(cmp.Or(os.Getenv("ARGOCD_PLUGINSOCKFILEPATH"), "/home/argocd/cmp-server/plugins"), "yokecd.sock"),
-		Addr:       ":3666",
-		Namespace:  cmp.Or(os.Getenv("ARGOCD_NAMESPACE"), "default"),
-		Svr:        svr.ConfigFromEnv(),
+func ConfigFromEnv() (cfg Config) {
+	cfg.SocketPath = filepath.Join(cmp.Or(os.Getenv("ARGOCD_PLUGINSOCKFILEPATH"), "/home/argocd/cmp-server/plugins"), "yokecd.sock")
+	cfg.Addr = ":3666"
+	cfg.Namespace = cmp.Or(os.Getenv("ARGOCD_NAMESPACE"), "default")
+
+	var verificationKeyPath string
+	conf.Environ.Var(&cfg.CacheFS, "YOKECD_CACHE_FS", conf.Default(os.TempDir()))
+	conf.Environ.Var(&cfg.MaxConcurrency, "YOKECD_MAX_CONCURRENCY", conf.Default(max(runtime.GOMAXPROCS(0), 4)))
+	conf.Environ.Var(&cfg.ModuleAllowList, "MODULE_ALLOW_LIST")
+	conf.Environ.Var(&verificationKeyPath, "MODULE_VERIFICATION_KEYS_PATH")
+	conf.Environ.MustParse()
+
+	if verificationKeyPath != "" {
+		fs := conf.MakeParser(conf.MustFSFromRootPath("/"))
+		fs.Var(&cfg.ModuleVerificationKeys, verificationKeyPath, conf.JSON[xcrypto.PublicKeySet], conf.Required[xcrypto.PublicKeySet](true))
+		fs.MustParse()
 	}
+
+	return cfg
 }
 
 func Run(ctx context.Context, cfg Config) (err error) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	client, err := svr.NewClient()
+	client, err := NewClient()
 	if err != nil {
 		return err
 	}
 
-	mods := cache.NewModuleCache(cfg.Svr.CacheFS, cfg.Svr.ModuleAllowList, cfg.Svr.ModuleVerificationKeys)
+	mods := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys)
 
 	if err := os.Remove(cfg.SocketPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("failed to remove stale socket: %w", err)
@@ -71,7 +89,7 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	defer os.Remove(cfg.SocketPath)
 
 	// YOKECD_MAX_CONCURRENCY bounds evaluations and go builds across all GenerateManifest calls.
-	limiter := svr.NewLimiter(cfg.Svr.MaxConcurrency)
+	limiter := NewLimiter(cfg.MaxConcurrency)
 
 	grpcServer := newGRPCServer(&service{
 		mods:      mods,
@@ -82,8 +100,8 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		logger:    logger,
 	})
 
-	// Probes only. /exec is deliberately absent: flights are evaluated in-process, and an unauthenticated
-	// endpoint running arbitrary wasm with this service account is not worth exposing.
+	// Probes only: flights are evaluated in-process, and an unauthenticated endpoint running arbitrary wasm
+	// with this service account is not worth exposing.
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(http.ResponseWriter, *http.Request) {})
 	mux.HandleFunc("GET /memstats", xhttp.MemStatHandler)
@@ -93,8 +111,8 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		"starting yokecd cmp server",
 		"socket", cfg.SocketPath,
 		"addr", cfg.Addr,
-		"cacheFS", cfg.Svr.CacheFS,
-		"maxConcurrency", cfg.Svr.MaxConcurrency,
+		"cacheFS", cfg.CacheFS,
+		"maxConcurrency", cfg.MaxConcurrency,
 	)
 
 	errs := make(chan error, 2)
@@ -155,15 +173,15 @@ type service struct {
 	mods      *cache.ModuleCache
 	client    *k8s.Client
 	hostFuncs map[string]any
-	limiter   svr.Limiter
+	limiter   Limiter
 	namespace string
 	logger    *slog.Logger
 }
 
 var _ pluginService = (*service)(nil)
 
-// eval is svr.Eval, a var so tests can make it panic.
-var eval = svr.Eval
+// eval is Eval, a var so tests can make it panic.
+var eval = Eval
 
 // withSlot runs fn holding one of the YOKECD_MAX_CONCURRENCY slots. The slot is released even if fn panics:
 // the stream interceptor recovers panics, and a leaked slot would wedge the pod while /health stays green.
@@ -401,7 +419,26 @@ func (s *service) render(ctx context.Context, md *manifestRequestMetadata, repo 
 	// The stream is fully drained by now: only the evaluation itself holds a slot.
 	var output []byte
 	if err := s.withSlot(ctx, func() (err error) {
-		if output, err = eval(ctx, s.mods, s.client, s.hostFuncs, plugin.ExecuteReq(cfg, path, source)); err != nil {
+		if output, err = eval(ctx, s.mods, s.client, s.hostFuncs, ExecuteReq{
+			Source:       source,
+			Path:         path,
+			Release:      cfg.Application.Name,
+			Namespace:    cfg.Application.Namespace,
+			Args:         cfg.Flight.Args,
+			Env:          cfg.Env,
+			Input:        cfg.Flight.Input,
+			MaxMemoryMib: cfg.Flight.MaxMemoryMib,
+			Timeout:      cfg.Flight.Timeout,
+			Checksum:     cfg.Flight.Checksum,
+			ClusterAccess: host.ClusterAccessParams{
+				Enabled:          cfg.Flight.ClusterAccess,
+				ResourceMatchers: cfg.Flight.ResourceMatchers,
+			},
+			Insecure: cfg.Flight.Insecure,
+		}); err != nil {
+			if cache.IsDisallowedModuleError(err) {
+				return status.Errorf(codes.PermissionDenied, "failed to execute flight wasm: %v", err)
+			}
 			return fmt.Errorf("failed to execute flight wasm: %w", err)
 		}
 		return nil
