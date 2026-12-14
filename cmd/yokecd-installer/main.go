@@ -43,6 +43,8 @@ type ContainerOpts struct {
 type YokeCDServer struct {
 	ContainerOpts
 	CacheFS string `json:"cacheFS,omitzero"`
+	// raw env passthrough instead of one field per knob; promote a knob to a typed field if it needs validation.
+	Env []corev1.EnvVar `json:"env,omitzero" Description:"extra environment for the yokecd server, e.g. YOKECD_MAX_CONCURRENCY, GOMEMLIMIT"`
 }
 
 type Values struct {
@@ -54,6 +56,7 @@ type Values struct {
 	ArgoCD                 map[string]any `json:"argocd,omitzero" Description:"arguments passed to ArgoCD helm chart"`
 	ModuleAllowList        []string       `json:"moduleAllowList,omitzero" Description:"list of patterns that define the module allow-list. If empty all modules are allowed."`
 	ModuleVerificationKeys []string       `json:"moduleVerificationKeys,omitzero" Description:"list of public keys uses to verify modules. Allowlist takes precedence."`
+	NativeCMP              bool           `json:"nativeCMP,omitzero" Description:"run a single yokecd container serving the ArgoCD plugin protocol natively (yokecd -cmp) instead of argocd-cmp-server + yokecd-svr. Uses yokecdServer options."`
 }
 
 func run() error {
@@ -113,18 +116,15 @@ func run() error {
 		return err
 	}
 
+	namespaceEnv := corev1.EnvVar{Name: "ARGOCD_NAMESPACE", Value: cmp.Or(deployment.Namespace, flight.Namespace())}
+
 	plugin := corev1.Container{
 		Name:            "yokecd",
 		Command:         []string{"/var/run/argocd/argocd-cmp-server"},
 		Image:           cfg.Image + ":" + cfg.Version,
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Resources:       cfg.YokeCDPlugin.Resources,
-		Env: []corev1.EnvVar{
-			{
-				Name:  "ARGOCD_NAMESPACE",
-				Value: cmp.Or(deployment.Namespace, flight.Namespace()),
-			},
-		},
+		Env:             []corev1.EnvVar{namespaceEnv},
 		VolumeMounts: []corev1.VolumeMount{
 			{
 				Name:      "var-files",
@@ -144,10 +144,6 @@ func run() error {
 			RunAsNonRoot: new(true),
 			RunAsUser:    ptr.To[int64](999),
 		},
-	}
-
-	if len(cfg.ModuleAllowList) > 0 {
-		plugin.Env = append(plugin.Env, corev1.EnvVar{Name: "MODULE_ALLOW_LIST", Value: strings.Join(cfg.ModuleAllowList, ",")})
 	}
 
 	cacheFS := cmp.Or(cfg.YokeCDServer.CacheFS, "/tmp")
@@ -180,6 +176,11 @@ func run() error {
 				MountPath: cacheFS,
 			},
 		},
+	}
+
+	// The allow list is enforced by the server, which loads modules; the plugin only forwards requests.
+	if len(cfg.ModuleAllowList) > 0 {
+		server.Env = append(server.Env, corev1.EnvVar{Name: "MODULE_ALLOW_LIST", Value: strings.Join(cfg.ModuleAllowList, ",")})
 	}
 
 	volumes := []corev1.Volume{
@@ -260,7 +261,25 @@ func run() error {
 		server.Env = append(server.Env, corev1.EnvVar{Name: "MODULE_VERIFICATION_KEYS_PATH", Value: path})
 	}
 
-	deployment.Spec.Template.Spec.Containers = append(deployment.Spec.Template.Spec.Containers, plugin, server)
+	server.Env = append(server.Env, cfg.YokeCDServer.Env...)
+
+	containers := []corev1.Container{plugin, server}
+
+	if cfg.NativeCMP {
+		// One process serves the CMP socket for repo-server, plus /health and /memstats on :3666.
+		server.Name = "yokecd"
+		server.Command = []string{"yokecd", "-cmp"}
+		server.Env = append(server.Env, namespaceEnv)
+		server.SecurityContext = plugin.SecurityContext
+		server.VolumeMounts = append(server.VolumeMounts, corev1.VolumeMount{Name: "plugins", MountPath: "/home/argocd/cmp-server/plugins"})
+		if cacheFS != "/tmp" {
+			// Build mode needs a writable /tmp for the checkout and go build.
+			server.VolumeMounts = append(server.VolumeMounts, corev1.VolumeMount{Name: "cmp-tmp", MountPath: "/tmp"})
+		}
+		containers = []corev1.Container{server}
+	}
+
+	deployment.Spec.Template.Spec.Containers = append(deployment.Spec.Template.Spec.Containers, containers...)
 	deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, volumes...)
 
 	return flight.JSONMarshalWrite(os.Stdout, resources)

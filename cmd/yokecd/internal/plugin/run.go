@@ -44,54 +44,24 @@ func Run(ctx context.Context, cfg Config) (err error) {
 			return nil, fmt.Errorf("failed to instantiate kubernetes clientset: %w", err)
 		}
 
-		secrets := make(map[string]string, len(cfg.Flight.Refs))
-		for name, ref := range cfg.Flight.Refs {
-			secret, err := client.Clientset.CoreV1().Secrets(cmp.Or(ref.Namespace, cfg.Namespace)).Get(ctx, ref.Secret, v1.GetOptions{})
-			if err != nil {
-				return nil, fmt.Errorf("failed to get secret reference %q: %w", ref.Secret, err)
-			}
-			value, ok := secret.Data[ref.Key]
-			if !ok {
-				return nil, fmt.Errorf("key %q not present in secret %q", ref.Key, ref.Secret)
-			}
-			secrets[name] = string(value)
-		}
-		return secrets, nil
+		return LookupSecrets(ctx, client, cfg)
 	}()
 	if err != nil {
-		return fmt.Errorf("failed to lookup secret references: %w", err)
+		return err
 	}
 
 	data, err := func() ([]byte, error) {
 		if cfg.Flight.Build {
-			cfg.Flight.Wasm, err = goBuild()
+			cfg.Flight.Wasm, err = GoBuild(ctx, "")
 			if err != nil {
 				return nil, fmt.Errorf("failed to build binary: %w", err)
 			}
 			defer os.Remove(cfg.Flight.Wasm)
 		}
 
-		wasmPath, err := func() (string, error) {
-			if !strings.HasPrefix(cfg.Flight.Wasm, "http://") && !strings.HasPrefix(cfg.Flight.Wasm, "https://") {
-				return cfg.Flight.Wasm, nil
-			}
-
-			tpl, err := template.New("").Parse(cfg.Flight.Wasm)
-			if err != nil {
-				return "", fmt.Errorf("invalid template: %w", err)
-			}
-
-			tpl.Option("missingkey=error")
-
-			var builder strings.Builder
-			if err := tpl.Execute(&builder, secrets); err != nil {
-				return "", fmt.Errorf("failed to execute template: %w", err)
-			}
-
-			return builder.String(), nil
-		}()
+		wasmPath, err := WasmPath(cfg.Flight.Wasm, secrets)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get wasm path: %w", err)
+			return nil, err
 		}
 
 		uri, err := url.Parse(wasmPath)
@@ -127,38 +97,103 @@ func Run(ctx context.Context, cfg Config) (err error) {
 			return nil, fmt.Errorf("failed to get source wasm: %w", err)
 		}
 
-		return svr.Exec(ctx, svr.ExecuteReq{
-			Source:       source,
-			Path:         wasmPath,
-			Release:      cfg.Application.Name,
-			Namespace:    cfg.Application.Namespace,
-			Args:         cfg.Flight.Args,
-			Env:          cfg.Env,
-			Input:        cfg.Flight.Input,
-			MaxMemoryMib: cfg.Flight.MaxMemoryMib,
-			Timeout:      cfg.Flight.Timeout,
-			Checksum:     cfg.Flight.Checksum,
-			ClusterAccess: host.ClusterAccessParams{
-				Enabled:          cfg.Flight.ClusterAccess,
-				ResourceMatchers: cfg.Flight.ResourceMatchers,
-			},
-			Insecure: cfg.Flight.Insecure,
-		})
+		return svr.Exec(ctx, ExecuteReq(cfg, wasmPath, source))
 	}()
 	if err != nil {
 		return fmt.Errorf("failed to execute flight wasm: %w", err)
 	}
 
+	resources, err := Render(data, cfg)
+	if err != nil {
+		return err
+	}
+
+	return encodeResources(json.NewEncoder(internal.Stdout(ctx)), resources)
+}
+
+// LookupSecrets resolves the `refs` parameter into a name -> value map using the given client.
+func LookupSecrets(ctx context.Context, client *k8s.Client, cfg Config) (map[string]string, error) {
+	if len(cfg.Flight.Refs) == 0 {
+		return nil, nil
+	}
+	secrets := make(map[string]string, len(cfg.Flight.Refs))
+	for name, ref := range cfg.Flight.Refs {
+		secret, err := client.Clientset.CoreV1().Secrets(cmp.Or(ref.Namespace, cfg.Namespace)).Get(ctx, ref.Secret, v1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("failed to lookup secret references: failed to get secret reference %q: %w", ref.Secret, err)
+		}
+		value, ok := secret.Data[ref.Key]
+		if !ok {
+			return nil, fmt.Errorf("failed to lookup secret references: key %q not present in secret %q", ref.Key, ref.Secret)
+		}
+		secrets[name] = string(value)
+	}
+	return secrets, nil
+}
+
+// IsRemote reports whether the wasm parameter points to a remote module rather than a file in the repository.
+func IsRemote(wasm string) bool {
+	for _, prefix := range []string{"http://", "https://", "oci://"} {
+		if strings.HasPrefix(wasm, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// WasmPath renders secret refs into http(s) wasm URLs.
+func WasmPath(wasm string, secrets map[string]string) (string, error) {
+	if !strings.HasPrefix(wasm, "http://") && !strings.HasPrefix(wasm, "https://") {
+		return wasm, nil
+	}
+
+	tpl, err := template.New("").Option("missingkey=error").Parse(wasm)
+	if err != nil {
+		return "", fmt.Errorf("failed to get wasm path: invalid template: %w", err)
+	}
+
+	var builder strings.Builder
+	if err := tpl.Execute(&builder, secrets); err != nil {
+		return "", fmt.Errorf("failed to get wasm path: failed to execute template: %w", err)
+	}
+
+	return builder.String(), nil
+}
+
+// ExecuteReq maps the plugin config onto a module execution request.
+func ExecuteReq(cfg Config, wasmPath string, source []byte) svr.ExecuteReq {
+	return svr.ExecuteReq{
+		Source:       source,
+		Path:         wasmPath,
+		Release:      cfg.Application.Name,
+		Namespace:    cfg.Application.Namespace,
+		Args:         cfg.Flight.Args,
+		Env:          cfg.Env,
+		Input:        cfg.Flight.Input,
+		MaxMemoryMib: cfg.Flight.MaxMemoryMib,
+		Timeout:      cfg.Flight.Timeout,
+		Checksum:     cfg.Flight.Checksum,
+		ClusterAccess: host.ClusterAccessParams{
+			Enabled:          cfg.Flight.ClusterAccess,
+			ResourceMatchers: cfg.Flight.ResourceMatchers,
+		},
+		Insecure: cfg.Flight.Insecure,
+	}
+}
+
+// Render turns raw flight output into the final resources: sync waves per stage and yoke metadata.
+func Render(data []byte, cfg Config) ([]*unstructured.Unstructured, error) {
 	stages, err := internal.ParseStages(data)
 	if err != nil {
-		return fmt.Errorf("failed to parse output into valid flight output: %w\n\nGot: %q", err, data)
+		return nil, fmt.Errorf("failed to parse output into valid flight output: %w\n\nGot: %q", err, data)
 	}
 
 	addSyncWaveAnnotations(stages)
 
-	internal.AddYokeMetadata(stages.Flatten(), cfg.Application.Name, cfg.Application.Namespace, "yokecd")
+	resources := stages.Flatten()
+	internal.AddYokeMetadata(resources, cfg.Application.Name, cfg.Application.Namespace, "yokecd")
 
-	return encodeResources(json.NewEncoder(internal.Stdout(ctx)), stages.Flatten())
+	return resources, nil
 }
 
 func addSyncWaveAnnotations(stages internal.Stages) {
@@ -188,7 +223,8 @@ func encodeResources(out *json.Encoder, resources []*unstructured.Unstructured) 
 	return nil
 }
 
-func goBuild() (string, error) {
+// GoBuild builds the go package in dir ("" for the working directory) to a temp wasm file and returns its path.
+func GoBuild(ctx context.Context, dir string) (string, error) {
 	file, err := os.CreateTemp("", "main.*.wasm")
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file to build wasm towards: %w", err)
@@ -197,10 +233,14 @@ func goBuild() (string, error) {
 		return "", fmt.Errorf("failed to close temp wasm file: %w", err)
 	}
 
-	cmd := exec.Command("go", "build", "-o", file.Name(), ".")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", file.Name(), ".")
+	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
 
-	return file.Name(), cmd.Run()
+	if output, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(file.Name())
+		return "", fmt.Errorf("%w: %s", err, output)
+	}
+
+	return file.Name(), nil
 }

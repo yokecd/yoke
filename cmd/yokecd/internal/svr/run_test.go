@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -59,7 +61,7 @@ func TestPluginServer(t *testing.T) {
 		return count
 	}
 
-	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil))
+	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil, nil))
 	defer svr.Close()
 
 	// Match Exec's hardcoded default.
@@ -156,7 +158,7 @@ func TestPluginServerLookup(t *testing.T) {
 	client, err := k8s.NewClientFromKubeConfig(home.Kubeconfig)
 	require.NoError(t, err)
 
-	svr := httptest.NewUnstartedServer(Handler(mods, logger, client))
+	svr := httptest.NewUnstartedServer(Handler(mods, logger, client, nil))
 	defer svr.Close()
 
 	listener, err := net.Listen("tcp", ":3666")
@@ -270,7 +272,7 @@ func TestCodeSigning(t *testing.T) {
 
 	mods := cache.NewModuleCache("./test_output", nil, xcrypto.PublicKeySet{fingerprint: pub})
 
-	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil))
+	svr := httptest.NewUnstartedServer(Handler(mods, logger, nil, nil))
 	defer svr.Close()
 
 	// Match Exec's hardcoded default.
@@ -292,4 +294,41 @@ func TestCodeSigning(t *testing.T) {
 		Namespace: "bar",
 	})
 	require.NoError(t, err)
+}
+
+func TestExecConcurrencyLimit(t *testing.T) {
+	handler := Handler(cache.NewModuleCache(t.TempDir(), nil, nil), slog.New(slog.DiscardHandler), nil, NewLimiter(1))
+
+	// The first request holds the only slot while its body is still being read.
+	body, writer := io.Pipe()
+	first := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("POST", "/exec", body))
+		first <- rec.Code
+	}()
+
+	// Wait until the first request is blocked inside the handler holding the slot.
+	time.Sleep(50 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/exec", strings.NewReader("{")).WithContext(ctx))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, "second request must wait for a slot and give up when its context ends")
+
+	select {
+	case <-first:
+		t.Fatal("first request finished early")
+	default:
+	}
+
+	require.NoError(t, writer.CloseWithError(io.ErrUnexpectedEOF))
+	require.Equal(t, http.StatusBadRequest, <-first)
+
+	// The slot is released: the next request reaches body decoding.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/exec", strings.NewReader("{")))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
 }

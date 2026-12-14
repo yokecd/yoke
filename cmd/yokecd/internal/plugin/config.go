@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"cmp"
 	"encoding"
 	"encoding/json"
 	"fmt"
@@ -12,8 +13,6 @@ import (
 
 	"dario.cat/mergo"
 	"github.com/tidwall/sjson"
-
-	"github.com/davidmdm/conf"
 
 	"k8s.io/apimachinery/pkg/util/yaml"
 
@@ -51,6 +50,12 @@ type CmpParam struct {
 var _ encoding.TextUnmarshaler = new(Parameters)
 
 func (parameters *Parameters) UnmarshalText(data []byte) (err error) {
+	*parameters, err = ParseParameters(data, os.ReadFile)
+	return err
+}
+
+// ParseParameters parses ARGOCD_APP_PARAMETERS. readFile resolves `inputFiles` entries (relative to the app directory).
+func ParseParameters(data []byte, readFile func(string) ([]byte, error)) (parameters Parameters, err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("invalid config: %w", err)
@@ -59,7 +64,7 @@ func (parameters *Parameters) UnmarshalText(data []byte) (err error) {
 
 	var elems []CmpParam
 	if err := yaml.NewYAMLToJSONDecoder(bytes.NewReader(data)).Decode(&elems); err != nil {
-		return err
+		return parameters, err
 	}
 
 	build, _ := internal.Find(elems, func(param CmpParam) bool { return param.Name == "build" })
@@ -67,7 +72,7 @@ func (parameters *Parameters) UnmarshalText(data []byte) (err error) {
 	if build.String != "" {
 		parameters.Build, err = strconv.ParseBool(build.String)
 		if err != nil {
-			return fmt.Errorf("parsing parameter build: %w", err)
+			return parameters, fmt.Errorf("parsing parameter build: %w", err)
 		}
 	}
 
@@ -75,16 +80,16 @@ func (parameters *Parameters) UnmarshalText(data []byte) (err error) {
 	parameters.Wasm = strings.TrimLeft(wasm.String, "/")
 
 	if parameters.Wasm == "" && !parameters.Build {
-		return fmt.Errorf("wasm parameter must be provided or build enabled")
+		return parameters, fmt.Errorf("wasm parameter must be provided or build enabled")
 	}
 
 	if parameters.Wasm != "" && parameters.Build {
-		return fmt.Errorf("wasm asset cannot be present and build enabled")
+		return parameters, fmt.Errorf("wasm asset cannot be present and build enabled")
 	}
 
-	input, err := parseInput(elems)
+	input, err := parseInput(elems, readFile)
 	if err != nil {
-		return err
+		return parameters, err
 	}
 	parameters.Input = input
 
@@ -95,7 +100,7 @@ func (parameters *Parameters) UnmarshalText(data []byte) (err error) {
 
 	if refs.Map != nil {
 		if err := json.Unmarshal(refs.Map, &parameters.Refs); err != nil {
-			return err
+			return parameters, err
 		}
 	}
 
@@ -120,7 +125,7 @@ func (parameters *Parameters) UnmarshalText(data []byte) (err error) {
 		return uint32(maxMemoryMib), nil
 	}()
 	if err != nil {
-		return fmt.Errorf("failed to parse parameter maxMemoryMib: %w", err)
+		return parameters, fmt.Errorf("failed to parse parameter maxMemoryMib: %w", err)
 	}
 
 	parameters.Timeout, err = func() (time.Duration, error) {
@@ -131,7 +136,7 @@ func (parameters *Parameters) UnmarshalText(data []byte) (err error) {
 		return time.ParseDuration(param.String)
 	}()
 	if err != nil {
-		return fmt.Errorf("failed to parse parameter timeout: %w", err)
+		return parameters, fmt.Errorf("failed to parse parameter timeout: %w", err)
 	}
 
 	parameters.Checksum = func() string {
@@ -144,11 +149,11 @@ func (parameters *Parameters) UnmarshalText(data []byte) (err error) {
 	insecure, _ := internal.Find(elems, func(param CmpParam) bool { return param.Name == "insecure" })
 	parameters.Insecure, _ = strconv.ParseBool(insecure.String)
 
-	return nil
+	return parameters, nil
 }
 
 // parses `input` or `inputFiles` CMP parameters to compose the `Input` Flight param value
-func parseInput(params []CmpParam) (string, error) {
+func parseInput(params []CmpParam, readFile func(string) ([]byte, error)) (string, error) {
 	// value can be either `string` or `map`
 	input, _ := internal.Find(params, func(p CmpParam) bool { return p.Name == "input" })
 
@@ -162,13 +167,12 @@ func parseInput(params []CmpParam) (string, error) {
 	inputFiles, _ := internal.Find(params, func(p CmpParam) bool { return p.Name == "inputFiles" })
 
 	for _, filePath := range inputFiles.Array {
-		file, err := os.Open(filePath)
+		data, err := readFile(filePath)
 		if err != nil {
 			return "", fmt.Errorf("could not read file '%v': %v", filePath, err)
 		}
-		defer file.Close()
 
-		decoder := yaml.NewYAMLOrJSONDecoder(file, 4096)
+		decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
 
 		var out map[string]any
 		if err := decoder.Decode(&out); err != nil {
@@ -237,27 +241,47 @@ type Config struct {
 	Env         map[string]string
 }
 
-func ConfigFromEnv() (cfg Config) {
-	cfg.Env = map[string]string{}
-
+// ConfigFromEnv builds the config from the process environment (CLI mode, invoked by argocd-cmp-server).
+func ConfigFromEnv() (Config, error) {
+	env := map[string]string{}
 	for _, e := range os.Environ() {
-		envvar, ok := strings.CutPrefix(e, "ARGOCD_ENV_")
-		if !ok {
-			continue
+		if k, v, ok := strings.Cut(e, "="); ok {
+			env[k] = v
 		}
-		k, v, ok := strings.Cut(envvar, "=")
-		if !ok {
-			continue
+	}
+	return ConfigFromMap(env, os.ReadFile)
+}
+
+// ConfigFromMap builds the config from an explicit environment, without touching process-global state.
+func ConfigFromMap(env map[string]string, readFile func(string) ([]byte, error)) (cfg Config, err error) {
+	cfg.Env = map[string]string{}
+	for k, v := range env {
+		if name, ok := strings.CutPrefix(k, "ARGOCD_ENV_"); ok {
+			cfg.Env[name] = v
 		}
-		cfg.Env[k] = v
 	}
 
-	conf.Environ.Var(&cfg.Namespace, "ARGOCD_NAMESPACE", conf.Default("default"))
-	conf.Environ.Var(&cfg.Application.Name, "ARGOCD_APP_NAME", conf.Required[string](true))
-	conf.Environ.Var(&cfg.Application.Namespace, "ARGOCD_APP_NAMESPACE", conf.Required[string](true))
-	conf.Environ.Var(&cfg.Flight, "ARGOCD_APP_PARAMETERS", conf.Required[Parameters](true))
+	cfg.Namespace = cmp.Or(env["ARGOCD_NAMESPACE"], "default")
 
-	conf.Environ.MustParse()
+	for _, required := range []struct {
+		dst *string
+		key string
+	}{
+		{&cfg.Application.Name, "ARGOCD_APP_NAME"},
+		{&cfg.Application.Namespace, "ARGOCD_APP_NAMESPACE"},
+	} {
+		if *required.dst = env[required.key]; *required.dst == "" {
+			return cfg, fmt.Errorf("%s: required but not set", required.key)
+		}
+	}
 
-	return cfg
+	params, ok := env["ARGOCD_APP_PARAMETERS"]
+	if !ok {
+		return cfg, fmt.Errorf("ARGOCD_APP_PARAMETERS: required but not set")
+	}
+	if cfg.Flight, err = ParseParameters([]byte(params), readFile); err != nil {
+		return cfg, fmt.Errorf("ARGOCD_APP_PARAMETERS: %w", err)
+	}
+
+	return cfg, nil
 }
