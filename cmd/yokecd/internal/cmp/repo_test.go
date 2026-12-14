@@ -28,7 +28,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
-	"github.com/yokecd/yoke/cmd/yokecd/internal/svr"
 	"github.com/yokecd/yoke/internal/k8s"
 	"github.com/yokecd/yoke/internal/wasi/cache"
 	"github.com/yokecd/yoke/internal/wasi/host"
@@ -390,10 +389,10 @@ func (b *syncBuffer) String() string {
 
 func TestPanicReleasesSlot(t *testing.T) {
 	var panicked atomic.Bool
-	defer func(orig func(context.Context, *cache.ModuleCache, *k8s.Client, map[string]any, svr.ExecuteReq) ([]byte, error)) {
+	defer func(orig func(context.Context, *cache.ModuleCache, *k8s.Client, map[string]any, ExecuteReq) ([]byte, error)) {
 		eval = orig
 	}(eval)
-	eval = func(context.Context, *cache.ModuleCache, *k8s.Client, map[string]any, svr.ExecuteReq) ([]byte, error) {
+	eval = func(context.Context, *cache.ModuleCache, *k8s.Client, map[string]any, ExecuteReq) ([]byte, error) {
 		if !panicked.Swap(true) {
 			panic("eval boom")
 		}
@@ -401,7 +400,7 @@ func TestPanicReleasesSlot(t *testing.T) {
 	}
 
 	var logs syncBuffer
-	conn := startServer(t, &service{limiter: svr.NewLimiter(1), logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	conn := startServer(t, &service{limiter: NewLimiter(1), logger: slog.New(slog.NewTextHandler(&logs, nil))})
 
 	repo := makeTgz(t, tarEntry{Name: "apps/demo/values.yaml", Body: []byte("{}")})
 	md := &manifestRequestMetadata{

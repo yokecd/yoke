@@ -21,10 +21,13 @@ import (
 	"github.com/yokecd/yoke/internal/x"
 )
 
-func buildFlight(t testing.TB) []byte {
+func buildFlight(t testing.TB) []byte { return buildMod(t, "flight") }
+
+// buildMod compiles ../testing/mods/<name> to wasm.
+func buildMod(t testing.TB, name string) []byte {
 	t.Helper()
-	out := filepath.Join(t.TempDir(), "flight.wasm")
-	require.NoError(t, x.X("go build -o "+out+" ../testing/mods/flight", x.Env("GOOS=wasip1", "GOARCH=wasm")))
+	out := filepath.Join(t.TempDir(), name+".wasm")
+	require.NoError(t, x.X("go build -o "+out+" ../testing/mods/"+name, x.Env("GOOS=wasip1", "GOARCH=wasm")))
 	wasm, err := os.ReadFile(out)
 	require.NoError(t, err)
 	return wasm
