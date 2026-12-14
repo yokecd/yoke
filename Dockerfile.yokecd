@@ -18,6 +18,5 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /bin/yokecd ./cmd/yokecd
 FROM golang:1.26-alpine
 
 COPY --from=builder /bin/yokecd /bin/yokecd
-COPY ./cmd/yokecd/plugin.yaml /home/argocd/cmp-server/config/plugin.yaml
 
 RUN chmod -R 777 /go
