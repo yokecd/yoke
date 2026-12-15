@@ -22,13 +22,18 @@ import (
 	"github.com/yokecd/yoke/pkg/yoke"
 )
 
+type moduleKey struct {
+	id           string
+	maxMemoryMib uint32
+}
+
 type CachedModule struct {
 	Instance weak.Pointer[wasi.Module]
 	mutex    sync.RWMutex
 }
 
 type ModuleCache struct {
-	mods  *xsync.Map[string, *CachedModule]
+	mods  *xsync.Map[moduleKey, *CachedModule]
 	paths *xsync.Map[string, *sync.Mutex]
 
 	fsRoot    string
@@ -38,7 +43,7 @@ type ModuleCache struct {
 
 func NewModuleCache(fsRoot string, globs internal.Globs, keys xcrypto.PublicKeySet) *ModuleCache {
 	return &ModuleCache{
-		mods:      new(xsync.Map[string, *CachedModule]),
+		mods:      new(xsync.Map[moduleKey, *CachedModule]),
 		paths:     new(xsync.Map[string, *sync.Mutex]),
 		fsRoot:    fsRoot,
 		AllowList: globs,
@@ -69,9 +74,9 @@ func (cache *ModuleCache) All() iter.Seq[*wasi.Module] {
 }
 
 func (cache *ModuleCache) FromSource(ctx context.Context, wasm []byte, attrs ModuleAttrs) (*wasi.Module, error) {
-	key := internal.SHA1HexString(wasm)
+	key := moduleKey{id: internal.SHA1HexString(wasm), maxMemoryMib: attrs.MaxMemoryMib}
 	mod, _ := cache.mods.LoadOrStore(key, &CachedModule{mutex: sync.RWMutex{}})
-	if instance := mod.Instance.Value(); instance != nil && instance.MaxMemoryMib() == attrs.MaxMemoryMib {
+	if instance := mod.Instance.Value(); instance != nil {
 		return instance, nil
 	}
 
@@ -139,6 +144,8 @@ func (cache *ModuleCache) ValidateURL(url string) error {
 }
 
 func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mod *wasi.Module, err error) {
+	key := moduleKey{id: params.URL, maxMemoryMib: params.Attrs.MaxMemoryMib}
+
 	if err := cache.ValidateURL(params.URL); err != nil {
 		return nil, err
 	}
@@ -155,7 +162,7 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mo
 		}
 	}()
 
-	if mod := cache.pullFromCache(params.URL, params.Attrs); mod != nil {
+	if mod := cache.pullFromCache(key); mod != nil {
 		return mod, nil
 	}
 
@@ -164,7 +171,7 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mo
 	mutex.Lock()
 	defer mutex.Unlock()
 
-	if mod := cache.pullFromCache(params.URL, params.Attrs); mod != nil {
+	if mod := cache.pullFromCache(key); mod != nil {
 		return mod, nil
 	}
 
@@ -196,8 +203,8 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mo
 		return nil, err
 	}
 
-	cachedMod, _ := cache.mods.Load(internal.SHA1HexString(wasm))
-	cache.mods.Store(params.URL, cachedMod)
+	cachedMod, _ := cache.mods.Load(moduleKey{id: internal.SHA1HexString(wasm), maxMemoryMib: params.Attrs.MaxMemoryMib})
+	cache.mods.Store(key, cachedMod)
 
 	return module, nil
 }
@@ -244,16 +251,11 @@ func (cache ModuleCache) toDisk(url string, wasm []byte) error {
 	return nil
 }
 
-func (cache ModuleCache) pullFromCache(key string, attrs ModuleAttrs) *wasi.Module {
+func (cache ModuleCache) pullFromCache(key moduleKey) *wasi.Module {
 	if cachedMod, _ := cache.mods.Load(key); cachedMod != nil {
-		instance := func() *wasi.Module {
-			cachedMod.mutex.RLock()
-			defer cachedMod.mutex.RUnlock()
-			return cachedMod.Instance.Value()
-		}()
-		if instance != nil && instance.MaxMemoryMib() == attrs.MaxMemoryMib {
-			return instance
-		}
+		cachedMod.mutex.RLock()
+		defer cachedMod.mutex.RUnlock()
+		return cachedMod.Instance.Value()
 	}
 	return nil
 }

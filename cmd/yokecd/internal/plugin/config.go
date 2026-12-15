@@ -10,8 +10,9 @@ import (
 	"time"
 
 	"dario.cat/mergo"
-	"github.com/davidmdm/conf"
 	"github.com/tidwall/sjson"
+
+	"github.com/davidmdm/conf"
 
 	"k8s.io/apimachinery/pkg/util/yaml"
 

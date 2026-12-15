@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"google.golang.org/protobuf/types/known/emptypb"
+
 	pluginpb "github.com/yokecd/yoke/cmd/yokecd/internal/cmp/gen/plugin"
 	"github.com/yokecd/yoke/cmd/yokecd/internal/cmp/gen/plugin/pluginconnect"
 	"github.com/yokecd/yoke/cmd/yokecd/internal/plugin"
@@ -24,7 +26,6 @@ import (
 	"github.com/yokecd/yoke/internal/wasi/cache"
 	"github.com/yokecd/yoke/internal/xhttp"
 	"github.com/yokecd/yoke/pkg/yoke"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type Service struct {
