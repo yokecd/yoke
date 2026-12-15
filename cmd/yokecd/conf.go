@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/davidmdm/conf"
+
 	"github.com/yokecd/yoke/internal"
 	"github.com/yokecd/yoke/internal/xcrypto"
 )
