@@ -11,12 +11,14 @@
 package pluginconnect
 
 import (
-	connect "connectrpc.com/connect/v2"
 	context "context"
 	errors "errors"
-	plugin "github.com/yokecd/yoke/cmd/yokecd/internal/cmp/gen/plugin"
-	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	sync "sync"
+
+	connect "connectrpc.com/connect/v2"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
+
+	plugin "github.com/yokecd/yoke/cmd/yokecd/internal/cmp/gen/plugin"
 )
 
 const (
