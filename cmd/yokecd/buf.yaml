@@ -1,0 +1,16 @@
+version: v2
+modules:
+  - path: internal/cmp/proto
+lint:
+  use:
+    - STANDARD
+  except:
+    # Names and shapes are dictated by ArgoCD's plugin.proto.
+    - PACKAGE_VERSION_SUFFIX
+    - SERVICE_SUFFIX
+    - RPC_REQUEST_STANDARD_NAME
+    - RPC_RESPONSE_STANDARD_NAME
+    - RPC_REQUEST_RESPONSE_UNIQUE
+breaking:
+  use:
+    - WIRE_JSON

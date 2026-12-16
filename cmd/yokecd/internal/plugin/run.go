@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -20,11 +21,11 @@ const annotationArgocdSyncWave string = "argocd.argoproj.io/sync-wave"
 
 // LookupSecrets resolves the `refs` parameter into a name -> value map using the given client.
 func LookupSecrets(ctx context.Context, client *k8s.Client, cfg Config) (map[string]string, error) {
-	if len(cfg.Flight.Refs) == 0 {
+	if len(cfg.Parameters.Refs) == 0 {
 		return nil, nil
 	}
-	secrets := make(map[string]string, len(cfg.Flight.Refs))
-	for name, ref := range cfg.Flight.Refs {
+	secrets := make(map[string]string, len(cfg.Parameters.Refs))
+	for name, ref := range cfg.Parameters.Refs {
 		secret, err := client.Clientset.CoreV1().Secrets(cmp.Or(ref.Namespace, cfg.Namespace)).Get(ctx, ref.Secret, v1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("failed to lookup secret references: failed to get secret reference %q: %w", ref.Secret, err)
@@ -39,13 +40,10 @@ func LookupSecrets(ctx context.Context, client *k8s.Client, cfg Config) (map[str
 }
 
 // IsRemote reports whether the wasm parameter points to a remote module rather than a file in the repository.
-func IsRemote(wasm string) bool {
-	for _, prefix := range []string{"http://", "https://", "oci://"} {
-		if strings.HasPrefix(wasm, prefix) {
-			return true
-		}
-	}
-	return false
+func IsRemote(uri string) bool {
+	return slices.ContainsFunc([]string{"http://", "https://", "oci://"}, func(scheme string) bool {
+		return strings.HasPrefix(uri, scheme)
+	})
 }
 
 // WasmPath renders secret refs into http(s) wasm URLs.
@@ -67,8 +65,8 @@ func WasmPath(wasm string, secrets map[string]string) (string, error) {
 	return builder.String(), nil
 }
 
-// Render turns raw flight output into the final resources: sync waves per stage and yoke metadata.
-func Render(data []byte, cfg Config) ([]*unstructured.Unstructured, error) {
+// InterpretRawOutput turns raw flight output into the final resources: sync waves per stage and yoke metadata.
+func InterpretRawOutput(data []byte, cfg Config) ([]*unstructured.Unstructured, error) {
 	stages, err := internal.ParseStages(data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse output into valid flight output: %w\n\nGot: %q", err, data)

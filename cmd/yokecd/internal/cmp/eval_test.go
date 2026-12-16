@@ -1,15 +1,15 @@
 package cmp
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +27,16 @@ import (
 	wasik8s "github.com/yokecd/yoke/pkg/flight/wasi/k8s"
 	"github.com/yokecd/yoke/pkg/yoke"
 )
+
+// buildMod compiles ../testing/mods/<name> to wasm.
+func buildMod(t testing.TB, name string) []byte {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), name+".wasm")
+	require.NoError(t, x.X("go build -o "+out+" ../testing/mods/"+name, x.Env("GOOS=wasip1", "GOARCH=wasm")))
+	wasm, err := os.ReadFile(out)
+	require.NoError(t, err)
+	return wasm
+}
 
 func TestEvalEcho(t *testing.T) {
 	wasm := buildMod(t, "echo")
@@ -47,7 +57,7 @@ func TestEvalEcho(t *testing.T) {
 		return count
 	}
 
-	echo, err := Eval(t.Context(), mods, nil, nil, ExecuteReq{
+	echo, err := (&Service{ModuleCache: mods}).Eval(t.Context(), ExecuteReq{
 		Path:      source.URL,
 		Release:   "foo",
 		Namespace: "bar",
@@ -74,7 +84,7 @@ func TestEvalEcho(t *testing.T) {
 	)
 	require.Equal(t, 1, modCount())
 
-	_, err = Eval(t.Context(), mods, nil, nil, ExecuteReq{
+	_, err = (&Service{ModuleCache: mods}).Eval(t.Context(), ExecuteReq{
 		Path:      source.URL,
 		Release:   "baz",
 		Namespace: "default",
@@ -83,7 +93,7 @@ func TestEvalEcho(t *testing.T) {
 	require.Equal(t, 1, modCount())
 	require.EqualValues(t, 1, hits.Load(), "second evaluation must be served from the module cache")
 
-	_, err = Eval(t.Context(), mods, nil, nil, ExecuteReq{
+	_, err = (&Service{ModuleCache: mods}).Eval(t.Context(), ExecuteReq{
 		Path:      "oci://ghcr.io/yokecd/example", // Not allowed by allow list.
 		Release:   "baz",
 		Namespace: "default",
@@ -123,10 +133,10 @@ func TestEvalCodeSigning(t *testing.T) {
 
 	mods := cache.NewModuleCache(t.TempDir(), nil, xcrypto.PublicKeySet{fingerprint: pub})
 
-	_, err = Eval(t.Context(), mods, nil, nil, ExecuteReq{Path: source.URL, Release: "foo", Namespace: "bar"})
+	_, err = (&Service{ModuleCache: mods}).Eval(t.Context(), ExecuteReq{Path: source.URL, Release: "foo", Namespace: "bar"})
 	require.ErrorContains(t, err, "failed to verify module: module is unsigned")
 
-	_, err = Eval(t.Context(), mods, nil, nil, ExecuteReq{Path: source.URL + "/signed", Release: "foo", Namespace: "bar"})
+	_, err = (&Service{ModuleCache: mods}).Eval(t.Context(), ExecuteReq{Path: source.URL + "/signed", Release: "foo", Namespace: "bar"})
 	require.NoError(t, err)
 }
 
@@ -164,7 +174,7 @@ func TestEvalLookup(t *testing.T) {
 	require.NoError(t, err)
 
 	lookup := func(access yoke.ClusterAccessParams) ([]byte, error) {
-		return Eval(t.Context(), mods, client, hostFuncs, ExecuteReq{
+		return (&Service{ModuleCache: mods, Client: client, HostFuncs: hostFuncs}).Eval(t.Context(), ExecuteReq{
 			Path:          source.URL,
 			Release:       "foo",
 			Namespace:     "bar",
@@ -185,39 +195,4 @@ func TestEvalLookup(t *testing.T) {
 	var actual corev1.ConfigMap
 	require.NoError(t, json.Unmarshal(data, &actual))
 	require.Equal(t, "value", actual.Data["key"])
-}
-
-func TestLimiter(t *testing.T) {
-	release, err := Limiter(nil).Acquire(t.Context())
-	require.NoError(t, err, "a nil limiter is unlimited")
-	release()
-	require.Nil(t, NewLimiter(0))
-
-	limiter := NewLimiter(1)
-
-	release, err = limiter.Acquire(t.Context())
-	require.NoError(t, err)
-
-	// The only slot is held: a second acquire waits and gives up when its context ends.
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	_, err = limiter.Acquire(ctx)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-
-	// A waiter gets the slot as soon as it is released.
-	acquired := make(chan error, 1)
-	go func() {
-		r, err := limiter.Acquire(t.Context())
-		if err == nil {
-			r()
-		}
-		acquired <- err
-	}()
-	select {
-	case <-acquired:
-		t.Fatal("acquired a slot that is still held")
-	case <-time.After(20 * time.Millisecond):
-	}
-	release()
-	require.NoError(t, <-acquired)
 }
