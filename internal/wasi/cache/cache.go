@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"os"
 	"path/filepath"
@@ -232,23 +231,13 @@ func (cache ModuleCache) toDisk(url string, wasm []byte) error {
 	return nil
 }
 
-// maxWasmSize bounds decompressed modules so a small gzip bomb cannot exhaust memory. A var for tests.
-var maxWasmSize = 512 << 20
-
 func gunzip(data []byte) ([]byte, error) {
 	gr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
 	}
 	defer gr.Close()
-	wasm, err := io.ReadAll(io.LimitReader(gr, int64(maxWasmSize)+1))
-	if err != nil {
-		return nil, fmt.Errorf("failed to gunzip module: %w", err)
-	}
-	if len(wasm) > maxWasmSize {
-		return nil, fmt.Errorf("decompressed module exceeds the %d MiB limit", maxWasmSize>>20)
-	}
-	return wasm, nil
+	return internal.ReadAllWasm(gr)
 }
 
 func (cache ModuleCache) pullFromCache(key string, attrs ModuleAttrs) *wasi.Module {
