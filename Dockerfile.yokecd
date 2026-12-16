@@ -17,6 +17,14 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /bin/yokecd ./cmd/yokecd
 
 FROM golang:1.26-alpine
 
+RUN apk add curl
+
+# The container runs as a non-root user without a home directory: keep everything go writes under /tmp,
+# which the installer mounts as an emptyDir.
+ENV GOPATH=/tmp/go \
+    GOMODCACHE=/tmp/go/pkg/mod \
+    GOCACHE=/tmp/go/cache
+
 COPY --from=builder /bin/yokecd /bin/yokecd
 
 RUN chmod -R 777 /go

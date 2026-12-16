@@ -6,15 +6,19 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
-	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
+
+	cmppb "github.com/yokecd/yoke/cmd/yokecd/internal/cmp/gen/plugin"
+	"github.com/yokecd/yoke/cmd/yokecd/internal/cmp/gen/plugin/pluginconnect"
 )
 
 // benchRepo returns a tgz of a real ArgoCD monorepo when YOKECD_BENCH_REPO is set,
@@ -77,62 +81,38 @@ func benchRepo(b *testing.B) (tgz []byte, last string, files int) {
 	return buf.Bytes(), last, files
 }
 
-// benchServer serves GenerateManifest with a handler that only receives the repository in the given mode,
+// benchService serves GenerateManifest with a handler that only receives the repository in the given mode,
 // isolating stream handling from flight evaluation.
-func benchServer(b *testing.B, receive func(repo *repoStream) error) *grpc.ClientConn {
+type benchService struct {
+	pluginconnect.UnimplementedConfigManagementPluginServiceHandler
+	receive func(repo io.Reader) error
+}
+
+func (s benchService) GenerateManifest(_ context.Context, stream pluginconnect.ConfigManagementPluginServiceGenerateManifestServerStream) (*cmppb.ManifestResponse, error) {
+	request, err := UnwrapStream(stream)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.receive(request.RepoTGZ); err != nil {
+		return nil, err
+	}
+	actual, err := request.Hash()
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(actual, request.Metadata.Checksum) {
+		return nil, fmt.Errorf("checksum mismatch: expected %s but got %s", request.Metadata.Checksum, actual)
+	}
+	return &cmppb.ManifestResponse{}, nil
+}
+
+func benchServer(b *testing.B, receive func(repo io.Reader) error) pluginconnect.ConfigManagementPluginServiceClient {
 	b.Helper()
-
-	dir, err := os.MkdirTemp("", "cmpbench")
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = os.RemoveAll(dir) })
-
-	listener, err := net.Listen("unix", filepath.Join(dir, "s.sock"))
-	if err != nil {
-		b.Fatal(err)
-	}
-
-	server := grpc.NewServer(grpc.ForceServerCodecV2(codec{}), grpc.MaxRecvMsgSize(100<<20))
-	server.RegisterService(&grpc.ServiceDesc{
-		ServiceName: serviceName,
-		HandlerType: (*any)(nil),
-		Streams: []grpc.StreamDesc{{
-			StreamName:    "GenerateManifest",
-			ClientStreams: true,
-			Handler: func(_ any, stream grpc.ServerStream) error {
-				var req appStreamRequest
-				if err := stream.RecvMsg(&req); err != nil {
-					return err
-				}
-				repo := newRepoStream(stream)
-				defer func() { _ = repo.drain() }()
-				if err := receive(repo); err != nil {
-					return err
-				}
-				if err := repo.drain(); err != nil {
-					return err
-				}
-				if err := repo.verify(req.Metadata.Checksum); err != nil {
-					return err
-				}
-				return stream.SendMsg(&manifestResponse{})
-			},
-		}},
-	}, nil)
-	go func() { _ = server.Serve(listener) }()
-	b.Cleanup(server.Stop)
-
-	conn, err := grpc.NewClient(
-		"unix://"+listener.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.ForceCodecV2(codec{})),
-	)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = conn.Close() })
-	return conn
+	server := connect.NewServer()
+	pluginconnect.RegisterConfigManagementPluginServiceHandler(server, benchService{receive: receive})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, server, connecthttp.WithReadMaxBytes(100<<20))
+	return serve(b, mux)
 }
 
 func BenchmarkReceiveRepo(b *testing.B) {
@@ -142,11 +122,11 @@ func BenchmarkReceiveRepo(b *testing.B) {
 
 	modes := []struct {
 		Name    string
-		Receive func(*repoStream) error
+		Receive func(io.Reader) error
 	}{
 		{
 			Name: "untar-to-disk",
-			Receive: func(repo *repoStream) error {
+			Receive: func(repo io.Reader) error {
 				dir, err := os.MkdirTemp("", "cmpbench-untar")
 				if err != nil {
 					return err
@@ -157,8 +137,8 @@ func BenchmarkReceiveRepo(b *testing.B) {
 		},
 		{
 			Name: "scan-in-memory",
-			Receive: func(repo *repoStream) error {
-				files, _, err := scanFiles(repo, map[string]int64{last: maxInputFileSize})
+			Receive: func(repo io.Reader) error {
+				files, err := scanFiles(repo, []string{last})
 				if err == nil && len(files) != 1 {
 					err = fmt.Errorf("expected to find %q", last)
 				}
@@ -167,7 +147,7 @@ func BenchmarkReceiveRepo(b *testing.B) {
 		},
 		{
 			Name:    "discard",
-			Receive: func(*repoStream) error { return nil },
+			Receive: func(io.Reader) error { return nil },
 		},
 	}
 
@@ -178,8 +158,7 @@ func BenchmarkReceiveRepo(b *testing.B) {
 				b.SetBytes(int64(len(tgz)))
 				b.ReportAllocs()
 				for b.Loop() {
-					var resp manifestResponse
-					if err := call(context.Background(), conn, "GenerateManifest", &manifestRequestMetadata{Checksum: sum}, tgz, chunkSize, &resp); err != nil {
+					if _, err := generateCtx(context.Background(), conn, &cmppb.ManifestRequestMetadata{Checksum: sum}, tgz, chunkSize); err != nil {
 						b.Fatal(err)
 					}
 				}

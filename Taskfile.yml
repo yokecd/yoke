@@ -17,6 +17,14 @@ tasks:
     cmds:
       - go test -timeout 30m -p 1 -count 1 -v ./...
 
+  # Regenerates the ArgoCD CMP plugin bindings (protobuf + connect-go) from cmd/yokecd/internal/cmp/proto.
+  # buf and the protoc plugins run through `go run`, pinned in buf.gen.yaml: nothing to install.
+  proto:
+    dir: cmd/yokecd/internal/cmp
+    cmds:
+      - go run github.com/bufbuild/buf/cmd/buf@v1.76.0 lint
+      - go run github.com/bufbuild/buf/cmd/buf@v1.76.0 generate
+
   update-tools:
     cmds:
       - go install sigs.k8s.io/kind@latest
