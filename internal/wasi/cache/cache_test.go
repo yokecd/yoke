@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/yokecd/yoke/internal"
 )
 
 // testWasm returns a minimal valid wasm module made unique by a custom section name.
@@ -95,8 +97,8 @@ func TestDiskCacheCorruptFileRefetches(t *testing.T) {
 }
 
 func TestGunzipSizeLimit(t *testing.T) {
-	defer func(limit int) { maxWasmSize = limit }(maxWasmSize)
-	maxWasmSize = 1 << 10
+	defer func(limit int) { internal.MaxWasmSize = limit }(internal.MaxWasmSize)
+	internal.MaxWasmSize = 1 << 10
 
 	_, err := gunzip(gzipped(t, make([]byte, 1<<20)))
 	require.ErrorContains(t, err, "exceeds")
