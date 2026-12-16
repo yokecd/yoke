@@ -19,7 +19,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	jyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/utils/ptr"
 
@@ -40,7 +39,7 @@ type YokeCD struct {
 	Resources corev1.ResourceRequirements `json:"resources,omitzero"`
 	CacheFS   string                      `json:"cacheFS,omitzero"`
 	// raw env passthrough instead of one field per knob; promote a knob to a typed field if it needs validation.
-	Env []corev1.EnvVar `json:"env,omitzero" Description:"extra environment for the yokecd container, e.g. YOKECD_MAX_CONCURRENCY, GOMEMLIMIT"`
+	Env []corev1.EnvVar `json:"env,omitzero" Description:"extra environment for the yokecd container, e.g. GOMEMLIMIT"`
 }
 
 type Values struct {
@@ -112,7 +111,7 @@ func run() error {
 
 	cacheFS := path.Clean(cmp.Or(cfg.YokeCD.CacheFS, "/tmp"))
 
-	// One process serves the CMP socket for repo-server, plus /health and /memstats on :3666.
+	// One process serves the CMP socket for repo-server, plus /health and /memstats on the same socket.
 	yokecd := corev1.Container{
 		Name:            "yokecd",
 		Command:         []string{"yokecd"},
@@ -133,16 +132,20 @@ func run() error {
 			PeriodSeconds:  10,
 			TimeoutSeconds: 2,
 			ProbeHandler: corev1.ProbeHandler{
-				HTTPGet: &corev1.HTTPGetAction{
-					Path: "/health",
-					Port: intstr.FromInt(3666),
+				Exec: &corev1.ExecAction{
+					Command: []string{
+						"curl", "--fail", "--silent",
+						"--unix-socket", "/home/argocd/cmp-server/plugins/yokecd.sock",
+						"http://localhost/health",
+					},
 				},
 			},
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			{
-				Name:      "yokecd-cache",
-				MountPath: cacheFS,
+				// Scratch space: extracted repositories, built wasm and the go build and module caches.
+				Name:      "cmp-tmp",
+				MountPath: "/tmp",
 			},
 			{
 				Name:      "plugins",
@@ -153,7 +156,7 @@ func run() error {
 
 	volumes := []corev1.Volume{
 		{
-			Name: "yokecd-cache",
+			Name: "cmp-tmp",
 			VolumeSource: corev1.VolumeSource{
 				EmptyDir: &corev1.EmptyDirVolumeSource{},
 			},
@@ -161,10 +164,10 @@ func run() error {
 	}
 
 	if cacheFS != "/tmp" {
-		// Build mode needs a writable /tmp for the checkout and go build.
-		yokecd.VolumeMounts = append(yokecd.VolumeMounts, corev1.VolumeMount{Name: "cmp-tmp", MountPath: "/tmp"})
+		// The module cache lives on its own volume unless it is configured to live in /tmp.
+		yokecd.VolumeMounts = append(yokecd.VolumeMounts, corev1.VolumeMount{Name: "yokecd-cache", MountPath: cacheFS})
 		volumes = append(volumes, corev1.Volume{
-			Name: "cmp-tmp",
+			Name: "yokecd-cache",
 			VolumeSource: corev1.VolumeSource{
 				EmptyDir: &corev1.EmptyDirVolumeSource{},
 			},

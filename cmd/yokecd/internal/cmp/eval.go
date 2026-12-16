@@ -55,43 +55,19 @@ type ExecuteReq struct {
 	Insecure     bool
 }
 
-// Limiter bounds concurrent flight evaluations. A nil Limiter is unlimited.
-type Limiter chan struct{}
-
-// NewLimiter returns a Limiter allowing n concurrent evaluations; n <= 0 means unlimited.
-func NewLimiter(n int) Limiter {
-	if n <= 0 {
-		return nil
-	}
-	return make(Limiter, n)
-}
-
-// Acquire blocks until a slot is free or ctx ends. The returned release must be called exactly once.
-func (l Limiter) Acquire(ctx context.Context) (release func(), err error) {
-	if l == nil {
-		return func() {}, nil
-	}
-	select {
-	case l <- struct{}{}:
-		return func() { <-l }, nil
-	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	}
-}
-
 // Eval loads the requested module from the cache and evaluates the flight.
 // Errors for modules rejected by the allow list satisfy cache.IsDisallowedModuleError.
-func Eval(ctx context.Context, mods *cache.ModuleCache, client *k8s.Client, hostFuncs map[string]any, ex ExecuteReq) ([]byte, error) {
+func (svc *Service) Eval(ctx context.Context, ex ExecuteReq) ([]byte, error) {
 	attrs := cache.ModuleAttrs{
 		MaxMemoryMib:    ex.MaxMemoryMib,
-		HostFunctionMap: hostFuncs,
+		HostFunctionMap: svc.HostFuncs,
 	}
 
 	mod, err := func() (*wasi.Module, error) {
 		if len(ex.Source) > 0 {
-			return mods.FromSource(ctx, ex.Source, attrs)
+			return svc.ModuleCache.FromSource(ctx, ex.Source, attrs)
 		}
-		return mods.FromURL(
+		return svc.ModuleCache.FromURL(
 			ctx,
 			cache.FromURLParams{
 				URL:      ex.Path,
@@ -106,7 +82,7 @@ func Eval(ctx context.Context, mods *cache.ModuleCache, client *k8s.Client, host
 	}
 
 	return yoke.EvalFlight(ctx, yoke.EvalParams{
-		Client:        client,
+		Client:        svc.Client,
 		ClusterAccess: ex.ClusterAccess,
 		Release:       ex.Release,
 		Namespace:     ex.Namespace,
