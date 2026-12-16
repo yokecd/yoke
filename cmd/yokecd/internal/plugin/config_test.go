@@ -243,7 +243,7 @@ func TestConfigUnmarshallingInput(t *testing.T) {
 				{ name: wasm, string: main.wasm },
 				{ name: inputFiles, array: ['values.yaml']}
 			]`,
-			Error: "invalid config: could not read file 'values.yaml': open values.yaml: no such file or directory",
+			Error: "failed to get input from files: could not read file 'values.yaml': open values.yaml: no such file or directory",
 		},
 		{
 			Name: "handles errors - not being able to parse YAML/JSON file",
@@ -254,7 +254,7 @@ func TestConfigUnmarshallingInput(t *testing.T) {
 			Files: map[string]string{
 				"values.yaml": `this is not a YAML file`,
 			},
-			Error: "invalid config: could not parse YAML or JSON file 'values.yaml': error unmarshaling JSON: while decoding JSON: json: cannot unmarshal string into Go value of type map[string]interface {}",
+			Error: "failed to get input from files: could not parse YAML or JSON file 'values.yaml': error unmarshaling JSON: while decoding JSON: json: cannot unmarshal string into Go value of type map[string]interface {}",
 		},
 		{
 			Name: "nested map overrides with empty input",
@@ -420,19 +420,22 @@ nested:
 			}()
 
 			var actual Parameters
-
-			if tc.Error != "" {
-				require.EqualError(t, actual.UnmarshalText([]byte(tc.Input)), tc.Error)
-				return
-			}
-
 			require.NoError(t, actual.UnmarshalText([]byte(tc.Input)))
 
-			if tc.ExpectedInput != nil {
-				require.Equal(t, *tc.ExpectedInput, actual.Input)
+			input, err := actual.GetInput(os.ReadFile)
+
+			if tc.Error != "" {
+				require.EqualError(t, err, tc.Error)
 				return
 			}
-			require.JSONEq(t, tc.ExpectedInputJson, actual.Input)
+
+			require.NoError(t, err)
+
+			if tc.ExpectedInput != nil {
+				require.Equal(t, *tc.ExpectedInput, input)
+				return
+			}
+			require.JSONEq(t, tc.ExpectedInputJson, input)
 		})
 	}
 }

@@ -1,0 +1,19 @@
+version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: github.com/yokecd/yoke/cmd/yokecd/internal/cmp/gen
+plugins:
+  - local:
+      ["go", "run", "google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11"]
+    out: internal/cmp/gen
+    opt: paths=source_relative
+  - local:
+      [
+        "go",
+        "run",
+        "connectrpc.com/connect/v2/cmd/protoc-gen-connect-go@v2.2.0",
+      ]
+    out: internal/cmp/gen
+    opt: paths=source_relative

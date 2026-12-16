@@ -11,29 +11,19 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	corev1 "k8s.io/api/core/v1"
 
+	cmppb "github.com/yokecd/yoke/cmd/yokecd/internal/cmp/gen/plugin"
 	"github.com/yokecd/yoke/internal"
-	"github.com/yokecd/yoke/internal/x"
 )
 
 func buildFlight(t testing.TB) []byte { return buildMod(t, "flight") }
 
-// buildMod compiles ../testing/mods/<name> to wasm.
-func buildMod(t testing.TB, name string) []byte {
-	t.Helper()
-	out := filepath.Join(t.TempDir(), name+".wasm")
-	require.NoError(t, x.X("go build -o "+out+" ../testing/mods/"+name, x.Env("GOOS=wasip1", "GOARCH=wasm")))
-	wasm, err := os.ReadFile(out)
-	require.NoError(t, err)
-	return wasm
-}
-
-func configMaps(t *testing.T, resp *manifestResponse) map[string]corev1.ConfigMap {
+func configMaps(t *testing.T, resp *cmppb.ManifestResponse) map[string]corev1.ConfigMap {
 	t.Helper()
 	require.Empty(t, resp.SourceType)
 	result := map[string]corev1.ConfigMap{}
@@ -72,21 +62,23 @@ func main() { fmt.Println(` + "`" + `[{"apiVersion":"v1","kind":"ConfigMap","met
 	)
 
 	t.Run("CheckPluginConfiguration", func(t *testing.T) {
-		resp := &checkPluginConfigurationResponse{IsDiscoveryConfigured: true, ProvideGitCreds: true}
-		require.NoError(t, conn.Invoke(t.Context(), "/"+serviceName+"/CheckPluginConfiguration", &empty{}, resp))
-		require.Equal(t, &checkPluginConfigurationResponse{}, resp)
+		resp, err := conn.CheckPluginConfiguration(t.Context(), &emptypb.Empty{})
+		require.NoError(t, err)
+		require.False(t, resp.IsDiscoveryConfigured)
+		require.False(t, resp.ProvideGitCreds)
 	})
 
 	t.Run("GetParametersAnnouncement", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
-		var resp parametersAnnouncementResponse
-		require.NoError(t, call(ctx, conn, "GetParametersAnnouncement", &manifestRequestMetadata{AppRelPath: "apps/demo"}, repo, 1024, &resp))
+		stream, err := conn.GetParametersAnnouncement(ctx)
+		_, err = sendRepo(stream, err, &cmppb.ManifestRequestMetadata{AppRelPath: "apps/demo"}, repo, 1024)
+		require.NoError(t, err)
 	})
 
 	t.Run("local wasm with inputFiles", func(t *testing.T) {
 		for _, chunkSize := range []int{1024, 256 << 10} {
-			resp, err := generate(t, conn, &manifestRequestMetadata{
+			resp, err := generate(t, conn, &cmppb.ManifestRequestMetadata{
 				AppName:    "demo",
 				AppRelPath: "apps/demo",
 				Checksum:   checksum(repo),
@@ -105,7 +97,7 @@ func main() { fmt.Println(` + "`" + `[{"apiVersion":"v1","kind":"ConfigMap","met
 	})
 
 	t.Run("remote wasm with input", func(t *testing.T) {
-		resp, err := generate(t, conn, &manifestRequestMetadata{
+		resp, err := generate(t, conn, &cmppb.ManifestRequestMetadata{
 			AppRelPath: "apps/demo",
 			Checksum:   checksum(repo),
 			Env: appEnv(params(t,
@@ -122,7 +114,7 @@ func main() { fmt.Println(` + "`" + `[{"apiVersion":"v1","kind":"ConfigMap","met
 	})
 
 	t.Run("build mode", func(t *testing.T) {
-		resp, err := generate(t, conn, &manifestRequestMetadata{
+		resp, err := generate(t, conn, &cmppb.ManifestRequestMetadata{
 			AppRelPath: "apps/build",
 			Checksum:   checksum(repo),
 			Env: appEnv(params(t,
@@ -133,7 +125,7 @@ func main() { fmt.Println(` + "`" + `[{"apiVersion":"v1","kind":"ConfigMap","met
 		require.NoError(t, err)
 		require.Contains(t, configMaps(t, resp), "built")
 
-		_, err = generate(t, conn, &manifestRequestMetadata{
+		_, err = generate(t, conn, &cmppb.ManifestRequestMetadata{
 			AppRelPath: "apps/build",
 			Checksum:   checksum(repo),
 			Env: appEnv(params(t,
@@ -144,8 +136,35 @@ func main() { fmt.Println(` + "`" + `[{"apiVersion":"v1","kind":"ConfigMap","met
 		require.ErrorContains(t, err, "could not read file 'missing.yaml'")
 	})
 
+	t.Run("build mode leaves nothing behind", func(t *testing.T) {
+		// Set after startServer: the socket must not land in a long temp path.
+		tmp := t.TempDir()
+		t.Setenv("TMPDIR", tmp)
+
+		for _, input := range []string{"values.yaml", "missing.yaml"} {
+			_, _ = generate(t, conn, &cmppb.ManifestRequestMetadata{
+				AppRelPath: "apps/build",
+				Checksum:   checksum(repo),
+				Env: appEnv(params(t,
+					map[string]any{"name": "build", "string": "true"},
+					map[string]any{"name": "inputFiles", "array": []string{input}},
+				)),
+			}, repo, 64<<10)
+		}
+
+		// Repositories are extracted under <tmp>/repo; the directory itself may stay, but must be empty.
+		entries, err := os.ReadDir(tmp)
+		require.NoError(t, err)
+		for _, entry := range entries {
+			require.Equal(t, "repo", entry.Name(), "unexpected leftover in temp dir (built wasm?)")
+		}
+		left, err := os.ReadDir(filepath.Join(tmp, "repo"))
+		require.NoError(t, err)
+		require.Empty(t, left, "extracted repositories must be removed")
+	})
+
 	t.Run("flight error is returned to the client", func(t *testing.T) {
-		_, err := generate(t, conn, &manifestRequestMetadata{
+		_, err := generate(t, conn, &cmppb.ManifestRequestMetadata{
 			AppRelPath: "apps/demo",
 			Checksum:   checksum(repo),
 			Env: appEnv(params(t,
@@ -156,6 +175,36 @@ func main() { fmt.Println(` + "`" + `[{"apiVersion":"v1","kind":"ConfigMap","met
 		require.ErrorContains(t, err, "failed to execute flight wasm")
 	})
 
+	t.Run("flight timeout is reported to the client", func(t *testing.T) {
+		hang := makeTgz(t,
+			tarEntry{Name: "apps/hang/go.mod", Body: []byte("module hang\n\ngo 1.24\n")},
+			tarEntry{Name: "apps/hang/main.go", Body: []byte("package main\n\nfunc main() {\n\tfor {\n\t}\n}\n")},
+		)
+
+		// The client's deadline is far away: the flight's own timeout must fire first and be reported.
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		_, err := generateCtx(
+			ctx,
+			conn,
+			&cmppb.ManifestRequestMetadata{
+				AppRelPath: "apps/hang",
+				Checksum:   checksum(hang),
+				Env: appEnv(params(t,
+					map[string]any{"name": "build", "string": "true"},
+					map[string]any{"name": "timeout", "string": "500ms"},
+				)),
+			},
+			hang,
+			64<<10,
+		)
+		require.Error(t, err)
+		require.Less(t, time.Since(start), 20*time.Second)
+		require.ErrorContains(t, err, "failed to execute flight wasm")
+	})
+
 	t.Run("deadline leaves room for a structured error", func(t *testing.T) {
 		hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
 		defer hang.Close()
@@ -163,14 +212,20 @@ func main() { fmt.Println(` + "`" + `[{"apiVersion":"v1","kind":"ConfigMap","met
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 
-		var resp manifestResponse
-		err := call(ctx, conn, "GenerateManifest", &manifestRequestMetadata{
-			AppRelPath: "apps/demo",
-			Env:        appEnv(params(t, map[string]any{"name": "wasm", "string": hang.URL + "/flight.wasm"})),
-		}, repo, 64<<10, &resp)
+		_, err := generateCtx(
+			ctx,
+			conn,
+			&cmppb.ManifestRequestMetadata{
+				AppRelPath: "apps/demo",
+				Checksum:   checksum(repo), // repo-server always sends one, which makes the server drain the stream
+				Env:        appEnv(params(t, map[string]any{"name": "wasm", "string": hang.URL + "/flight.wasm"})),
+			},
+			repo,
+			64<<10,
+		)
 
-		// The server's own structured error (grpc keeps the DeadlineExceeded code), not the client-side deadline.
-		require.Equal(t, codes.DeadlineExceeded, status.Code(err), err)
+		// The server's own error arrives (with the deadline code), not the client-side deadline.
+		require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(err), err)
 		require.ErrorContains(t, err, "failed to execute flight wasm: failed to load remote wasm")
 	})
 }
