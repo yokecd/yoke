@@ -74,14 +74,17 @@ func LoadWasmFromURL(ctx context.Context, path string, insecure bool) ([]byte, e
 		return nil, fmt.Errorf("unexpected statuscode fetching %s: %d", uri.String(), resp.StatusCode)
 	}
 
-	r := func() io.Reader {
-		if resp.Header.Get("Content-Encoding") == "gzip" || strings.HasSuffix(req.URL.Path, ".gz") {
-			return gzipReader(resp.Body)
+	var r io.Reader = resp.Body // net/http already inflates Content-Encoding: gzip and strips the header.
+	if strings.HasSuffix(req.URL.Path, ".gz") {
+		gr, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create gzip reader: %w", err)
 		}
-		return resp.Body
-	}()
+		defer gr.Close()
+		r = gr
+	}
 
-	return io.ReadAll(r)
+	return internal.ReadAllWasm(r)
 }
 
 func loadFile(path string) (result []byte, err error) {
@@ -97,24 +100,13 @@ func loadFile(path string) (result []byte, err error) {
 		err = xerr.Join(err, file.Close())
 	}()
 
-	return io.ReadAll(gzipReader(file))
-}
+	gr, err := gzip.NewReader(file)
+	if err != nil {
+		return nil, err
+	}
+	defer gr.Close()
 
-func gzipReader(r io.Reader) io.Reader {
-	pr, pw := io.Pipe()
-	go func() {
-		gr, err := gzip.NewReader(r)
-		if err != nil {
-			pw.CloseWithError(err)
-			return
-		}
-		if _, err := io.Copy(pw, gr); err != nil {
-			pw.CloseWithError(err)
-		}
-		pw.CloseWithError(gr.Close())
-	}()
-
-	return pr
+	return internal.ReadAllWasm(gr)
 }
 
 type ClusterAccessParams = host.ClusterAccessParams

@@ -4,9 +4,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 )
+
+// MaxWasmSize caps how much ReadAllWasm reads, so a small gzip bomb cannot exhaust memory. A var for tests.
+var MaxWasmSize = 512 << 20
+
+// ReadAllWasm is io.ReadAll capped at MaxWasmSize. Use it wherever wasm is read or inflated.
+func ReadAllWasm(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, int64(MaxWasmSize)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxWasmSize {
+		return nil, fmt.Errorf("wasm module exceeds the %d MiB limit", MaxWasmSize>>20)
+	}
+	return data, nil
+}
 
 type (
 	stdoutKey struct{}
