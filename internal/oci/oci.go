@@ -7,7 +7,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"io"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/crane"
@@ -159,7 +158,7 @@ func PullArtifact(ctx context.Context, params PullArtifactParams) (artifact []by
 	}
 	defer func() { closeErrs = append(closeErrs, gr.Close()) }()
 
-	return io.ReadAll(gr)
+	return internal.ReadAllWasm(gr)
 }
 
 func gzipBuffer(data []byte) (compressed []byte, err error) {

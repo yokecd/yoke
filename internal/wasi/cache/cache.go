@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"os"
 	"path/filepath"
@@ -108,22 +107,20 @@ func IsDisallowedModuleError(err error) bool {
 	return errors.Is(err, ErrDisallowedModule(""))
 }
 
-func (cache *ModuleCache) loadWasm(ctx context.Context, uri string, insecure bool) ([]byte, error) {
-	data, err := os.ReadFile(cache.fsPath(uri))
-	if err == nil {
-		gr, err := gzip.NewReader(bytes.NewReader(data))
-		if err != nil {
-			return nil, fmt.Errorf("failed to create gzip reader for cached wasm file: %w", err)
+func (cache *ModuleCache) loadWasm(ctx context.Context, uri string, insecure bool) (data []byte, fromDisk bool, err error) {
+	if compressed, err := os.ReadFile(cache.fsPath(uri)); err == nil {
+		if data, err := gunzip(compressed); err == nil {
+			return data, true, nil
 		}
-		return io.ReadAll(gr)
+		// Corrupt cached file on disk: fall through to re-fetch and atomically replace it.
 	}
 
 	data, err = yoke.LoadWasmFromURL(ctx, uri, insecure)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load wasm: %w", err)
+		return nil, false, fmt.Errorf("failed to load wasm: %w", err)
 	}
 
-	return data, nil
+	return data, false, nil
 }
 
 type FromURLParams struct {
@@ -158,7 +155,7 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*w
 		return mod, nil
 	}
 
-	wasm, err := cache.loadWasm(ctx, params.URL, params.Insecure)
+	wasm, fromDisk, err := cache.loadWasm(ctx, params.URL, params.Insecure)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load remote wasm: %w", err)
 	}
@@ -175,8 +172,10 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*w
 		}
 	}
 
-	if err := cache.toDisk(params.URL, wasm); err != nil {
-		return nil, fmt.Errorf("failed to cache module on disk: %w", err)
+	if !fromDisk {
+		if err := cache.toDisk(params.URL, wasm); err != nil {
+			return nil, fmt.Errorf("failed to cache module on disk: %w", err)
+		}
 	}
 
 	module, err := cache.FromSource(ctx, wasm, params.Attrs)
@@ -194,6 +193,7 @@ func (cache ModuleCache) fsPath(uri string) string {
 	return filepath.Join(cache.fsRoot, internal.SHA1HexString([]byte(uri)))
 }
 
+// toDisk atomically writes the gzipped wasm to the fs cache so that readers never observe a partial file.
 func (cache ModuleCache) toDisk(url string, wasm []byte) error {
 	var (
 		compressed bytes.Buffer
@@ -205,10 +205,39 @@ func (cache ModuleCache) toDisk(url string, wasm []byte) error {
 	if err := gw.Close(); err != nil {
 		return fmt.Errorf("failed to close gzip writer: %w", err)
 	}
-	if err := os.WriteFile(cache.fsPath(url), compressed.Bytes(), 0o644); err != nil {
+
+	dst := cache.fsPath(url)
+
+	tmp, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file: %w", err)
+	}
+	defer os.Remove(tmp.Name()) // no-op after a successful rename
+
+	if _, err := tmp.Write(compressed.Bytes()); err != nil {
+		tmp.Close()
 		return fmt.Errorf("failed to write gzip wasm to cache: %w", err)
 	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return fmt.Errorf("failed to chmod cache file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close cache file: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), dst); err != nil {
+		return fmt.Errorf("failed to move cache file into place: %w", err)
+	}
 	return nil
+}
+
+func gunzip(data []byte) ([]byte, error) {
+	gr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+	}
+	defer gr.Close()
+	return internal.ReadAllWasm(gr)
 }
 
 func (cache ModuleCache) pullFromCache(key string, attrs ModuleAttrs) *wasi.Module {
