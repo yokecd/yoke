@@ -2,27 +2,15 @@ package internal
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/davidmdm/x/xerr"
 )
-
-// MaxWasmSize caps how much ReadAllWasm reads, so a small gzip bomb cannot exhaust memory. A var for tests.
-var MaxWasmSize = 512 << 20
-
-// ReadAllWasm is io.ReadAll capped at MaxWasmSize. Use it wherever wasm is read or inflated.
-func ReadAllWasm(r io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, int64(MaxWasmSize)+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > MaxWasmSize {
-		return nil, fmt.Errorf("wasm module exceeds the %d MiB limit", MaxWasmSize>>20)
-	}
-	return data, nil
-}
 
 type (
 	stdoutKey struct{}
@@ -81,4 +69,13 @@ func JSONReader(value any) io.Reader {
 		return pr
 	}
 	return bytes.NewReader(data)
+}
+
+func Gunzip(r io.Reader) (compressed []byte, err error) {
+	gr, err := gzip.NewReader(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+	}
+	defer func() { err = xerr.Join(gr.Close()) }()
+	return io.ReadAll(gr)
 }

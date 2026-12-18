@@ -152,27 +152,17 @@ func PullArtifact(ctx context.Context, params PullArtifactParams) (artifact []by
 	}
 	defer func() { closeErrs = append(closeErrs, rc.Close()) }()
 
-	gr, err := gzip.NewReader(rc)
-	if err != nil {
-		return nil, fmt.Errorf("unexpected layer content format: %w", err)
-	}
-	defer func() { closeErrs = append(closeErrs, gr.Close()) }()
-
-	return internal.ReadAllWasm(gr)
+	return internal.Gunzip(rc)
 }
 
 func gzipBuffer(data []byte) (compressed []byte, err error) {
 	var buffer bytes.Buffer
-
 	gw := gzip.NewWriter(&buffer)
-
 	if _, err := gw.Write(data); err != nil {
 		return nil, err
 	}
-
 	if err := gw.Close(); err != nil {
 		return nil, fmt.Errorf("closing gzip writer: %w", err)
 	}
-
 	return buffer.Bytes(), nil
 }

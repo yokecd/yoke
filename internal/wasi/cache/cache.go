@@ -109,7 +109,7 @@ func IsDisallowedModuleError(err error) bool {
 
 func (cache *ModuleCache) loadWasm(ctx context.Context, uri string, insecure bool) (data []byte, fromDisk bool, err error) {
 	if compressed, err := os.ReadFile(cache.fsPath(uri)); err == nil {
-		if data, err := gunzip(compressed); err == nil {
+		if data, err := internal.Gunzip(bytes.NewReader(compressed)); err == nil {
 			return data, true, nil
 		}
 		// Corrupt cached file on disk: fall through to re-fetch and atomically replace it.
@@ -229,15 +229,6 @@ func (cache ModuleCache) toDisk(url string, wasm []byte) error {
 		return fmt.Errorf("failed to move cache file into place: %w", err)
 	}
 	return nil
-}
-
-func gunzip(data []byte) ([]byte, error) {
-	gr, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
-	}
-	defer gr.Close()
-	return internal.ReadAllWasm(gr)
 }
 
 func (cache ModuleCache) pullFromCache(key string, attrs ModuleAttrs) *wasi.Module {
