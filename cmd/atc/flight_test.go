@@ -363,7 +363,7 @@ func TestFlightInvalidChecksum(t *testing.T) {
 			_, err = flightIntf.Update(context.Background(), flight, metav1.UpdateOptions{})
 			return err
 		}),
-		`cannot verify module against expected checksum: wanted "applebottomjeans"`,
+		`failed to verify checksum for module: expected "applebottomjeans"`,
 	)
 }
 

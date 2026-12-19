@@ -138,17 +138,24 @@ func (cache *ModuleCache) ValidateURL(url string) error {
 	return nil
 }
 
-func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*wasi.Module, error) {
+func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mod *wasi.Module, err error) {
 	if err := cache.ValidateURL(params.URL); err != nil {
 		return nil, err
 	}
 
-	expected := cmp.Or(params.Checksum, internal.ChecksumFromPath(params.URL))
+	if urlChecksum := internal.ChecksumFromPath(params.URL); urlChecksum != "" && params.Checksum != "" && !strings.EqualFold(urlChecksum, params.Checksum) {
+		return nil, fmt.Errorf("configured checksum validation does not match the url checksum: %s does not equal %s", params.Checksum, urlChecksum)
+	}
+
+	defer func() {
+		if mod != nil {
+			if expected := params.Checksum; expected != "" && !strings.EqualFold(expected, mod.SHA256Checksum()) {
+				mod, err = nil, fmt.Errorf("failed to verify checksum for module: expected %q but got %q", expected, mod.SHA256Checksum())
+			}
+		}
+	}()
 
 	if mod := cache.pullFromCache(params.URL, params.Attrs); mod != nil {
-		if err := verifyChecksum(expected, mod.SHA256Checksum()); err != nil {
-			return nil, err
-		}
 		return mod, nil
 	}
 
@@ -158,9 +165,6 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*w
 	defer mutex.Unlock()
 
 	if mod := cache.pullFromCache(params.URL, params.Attrs); mod != nil {
-		if err := verifyChecksum(expected, mod.SHA256Checksum()); err != nil {
-			return nil, err
-		}
 		return mod, nil
 	}
 
@@ -169,8 +173,10 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*w
 		return nil, fmt.Errorf("failed to load remote wasm: %w", err)
 	}
 
-	if err := verifyChecksum(expected, internal.SHA256HexString(wasm)); err != nil {
-		return nil, err
+	if expected := cmp.Or(params.Checksum, internal.ChecksumFromPath(params.URL)); expected != "" {
+		if actual := internal.SHA256HexString(wasm); !strings.EqualFold(expected, actual) {
+			return nil, fmt.Errorf("failed to verify checksum for module: expected %q but got %q", expected, actual)
+		}
 	}
 
 	if len(cache.Keys) > 0 && (len(cache.AllowList) == 0 || !cache.AllowList.Match(params.URL)) {
@@ -194,13 +200,6 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (*w
 	cache.mods.Store(params.URL, cachedMod)
 
 	return module, nil
-}
-
-func verifyChecksum(expected, actual string) error {
-	if expected != "" && !strings.EqualFold(expected, actual) {
-		return fmt.Errorf("failed to validate checksum for module: expected %q but got %q", expected, actual)
-	}
-	return nil
 }
 
 func (cache ModuleCache) fsPath(uri string) string {
