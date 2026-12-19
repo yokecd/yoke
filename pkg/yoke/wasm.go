@@ -1,7 +1,6 @@
 package yoke
 
 import (
-	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -74,14 +73,11 @@ func LoadWasmFromURL(ctx context.Context, path string, insecure bool) ([]byte, e
 		return nil, fmt.Errorf("unexpected statuscode fetching %s: %d", uri.String(), resp.StatusCode)
 	}
 
-	r := func() io.Reader {
-		if resp.Header.Get("Content-Encoding") == "gzip" || strings.HasSuffix(req.URL.Path, ".gz") {
-			return gzipReader(resp.Body)
-		}
-		return resp.Body
-	}()
+	if strings.HasSuffix(req.URL.Path, ".gz") {
+		return internal.Gunzip(resp.Body)
+	}
 
-	return io.ReadAll(r)
+	return io.ReadAll(resp.Body)
 }
 
 func loadFile(path string) (result []byte, err error) {
@@ -97,24 +93,7 @@ func loadFile(path string) (result []byte, err error) {
 		err = xerr.Join(err, file.Close())
 	}()
 
-	return io.ReadAll(gzipReader(file))
-}
-
-func gzipReader(r io.Reader) io.Reader {
-	pr, pw := io.Pipe()
-	go func() {
-		gr, err := gzip.NewReader(r)
-		if err != nil {
-			pw.CloseWithError(err)
-			return
-		}
-		if _, err := io.Copy(pw, gr); err != nil {
-			pw.CloseWithError(err)
-		}
-		pw.CloseWithError(gr.Close())
-	}()
-
-	return pr
+	return internal.Gunzip(file)
 }
 
 type ClusterAccessParams = host.ClusterAccessParams

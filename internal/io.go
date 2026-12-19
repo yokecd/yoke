@@ -2,10 +2,14 @@ package internal
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+
+	"github.com/davidmdm/x/xerr"
 )
 
 type (
@@ -65,4 +69,13 @@ func JSONReader(value any) io.Reader {
 		return pr
 	}
 	return bytes.NewReader(data)
+}
+
+func Gunzip(r io.Reader) (compressed []byte, err error) {
+	gr, err := gzip.NewReader(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+	}
+	defer func() { err = xerr.Join(gr.Close()) }()
+	return io.ReadAll(gr)
 }
