@@ -911,17 +911,10 @@ func TestCrossNamespace(t *testing.T) {
 
 	defer func() {
 		require.NoError(t, commander.Mayday(ctx, yoke.MaydayParams{Release: "crossnamespace-airway"}))
-
-		airwayIntf := client.Dynamic.Resource(schema.GroupVersionResource{
-			Group:    "yoke.cd",
-			Version:  "v1alpha1",
-			Resource: "airways",
-		})
-
 		testutils.EventuallyNoErrorf(
 			t,
 			func() error {
-				_, err := airwayIntf.Get(ctx, "tests.examples.com", metav1.GetOptions{})
+				_, err := client.AirwayIntf().Get(ctx, "tests.examples.com", metav1.GetOptions{})
 				if err == nil {
 					return fmt.Errorf("tests.examples.com has not been removed")
 				}
@@ -3911,34 +3904,7 @@ func TestInvalidChecksum(t *testing.T) {
 		}),
 	)
 
-	backendGVR := schema.GroupVersionResource{
-		Group:    "examples.com",
-		Version:  "v1",
-		Resource: "backends",
-	}
-
-	backendIntf := client.TypedInterface[backendv1.Backend](backendGVR).Namespace("default")
-
-	be, err := backendIntf.Create(
-		context.Background(),
-		&backendv1.Backend{
-			TypeMeta: metav1.TypeMeta{
-				Kind:       "Backend",
-				APIVersion: "examples.com/v1",
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "test",
-			},
-			Spec: backendv1.BackendSpec{
-				Image:    "yokecd/c4ts:latest",
-				Replicas: 1,
-			},
-		},
-		metav1.CreateOptions{},
-	)
-	require.NoError(t, err)
-
-	require.NoError(
+	require.ErrorContains(
 		t,
 		retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 			airway, err := client.AirwayIntf().Get(context.Background(), airway.Name, metav1.GetOptions{})
@@ -3949,20 +3915,7 @@ func TestInvalidChecksum(t *testing.T) {
 			_, err = client.AirwayIntf().Update(context.Background(), airway, metav1.UpdateOptions{})
 			return err
 		}),
-	)
-
-	require.ErrorContains(
-		t,
-		retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-			be, err := backendIntf.Get(context.Background(), be.Name, metav1.GetOptions{})
-			if err != nil {
-				return err
-			}
-			be.Spec.Replicas += 1
-			_, err = backendIntf.Update(context.Background(), be, metav1.UpdateOptions{})
-			return err
-		}),
-		`cannot verify module against expected checksum: wanted "applebottomjeans"`,
+		`failed to verify checksum for module: expected "applebottomjeans"`,
 	)
 }
 
