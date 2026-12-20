@@ -27,22 +27,24 @@ type moduleKey struct {
 	maxMemoryMib uint32
 }
 
-type CachedModule struct {
-	Instance weak.Pointer[wasi.Module]
-	mutex    sync.RWMutex
+// urlKey identifies an in-flight FromURL load so concurrent requests for the same URL download it once.
+type urlKey struct {
+	url          string
+	maxMemoryMib uint32
 }
 
-func (mod *CachedModule) Reference() *wasi.Module {
-	mod.mutex.RLock()
-	defer mod.mutex.RUnlock()
-	return mod.Instance.Value()
+type pendingCompile struct {
+	done chan struct{}
+	mod  *wasi.Module
+	err  error
 }
 
 type ModuleCache struct {
-	lru   *LRU[moduleKey, *wasi.Module]
-	mods  *xsync.Map[moduleKey, *CachedModule]
-	locks *xsync.Map[string, *sync.Mutex]
-	shas  *xsync.Map[string, string]
+	lru      *LRU[moduleKey, *wasi.Module]
+	mods     *xsync.Map[moduleKey, weak.Pointer[wasi.Module]]
+	shas     *xsync.Map[string, string]
+	flightMu sync.Mutex
+	pending  map[any]*pendingCompile
 
 	fsRoot    string
 	allowList internal.Globs
@@ -52,12 +54,12 @@ type ModuleCache struct {
 func NewModuleCache(lruCapacity int, fsRoot string, globs internal.Globs, keys xcrypto.PublicKeySet) *ModuleCache {
 	return &ModuleCache{
 		lru:       MakeLRU[moduleKey, *wasi.Module](lruCapacity),
-		mods:      new(xsync.Map[moduleKey, *CachedModule]),
-		locks:     new(xsync.Map[string, *sync.Mutex]),
+		mods:      new(xsync.Map[moduleKey, weak.Pointer[wasi.Module]]),
+		shas:      new(xsync.Map[string, string]),
+		pending:   map[any]*pendingCompile{},
 		fsRoot:    fsRoot,
 		allowList: globs,
 		keys:      keys,
-		shas:      new(xsync.Map[string, string]),
 	}
 }
 
@@ -70,7 +72,7 @@ func (cache *ModuleCache) All() iter.Seq[*wasi.Module] {
 	return func(yield func(*wasi.Module) bool) {
 		seen := map[*wasi.Module]struct{}{}
 		for _, ptr := range cache.mods.All() {
-			if instance := ptr.Instance.Value(); instance != nil {
+			if instance := ptr.Value(); instance != nil {
 				if _, ok := seen[instance]; ok {
 					continue
 				}
@@ -102,28 +104,28 @@ func (cache *ModuleCache) FromSource(ctx context.Context, wasm []byte, attrs Mod
 // fromSource compiles wasm into the weak pool under key without pinning it in the lru.
 // Callers are responsible for inserting the module into the lru.
 func (cache *ModuleCache) fromSource(ctx context.Context, key moduleKey, wasm []byte, attrs ModuleAttrs) (*wasi.Module, error) {
-	mod, _ := cache.mods.LoadOrStore(key, &CachedModule{mutex: sync.RWMutex{}})
-
-	mod.mutex.Lock()
-	defer mod.mutex.Unlock()
-
-	if instance := mod.Instance.Value(); instance != nil {
-		return instance, nil
+	lookup := func() *wasi.Module {
+		if ptr, ok := cache.mods.Load(key); ok {
+			return ptr.Value()
+		}
+		return nil
 	}
+	return cache.singleflight(ctx, key, lookup, func() (*wasi.Module, error) {
+		instance, err := wasi.Compile(ctx, wasi.CompileParams{
+			Wasm:            wasm,
+			CacheDir:        cache.fsRoot,
+			MaxMemoryMib:    attrs.MaxMemoryMib,
+			HostFunctionMap: attrs.HostFunctionMap,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to compile module: %w", err)
+		}
 
-	instance, err := wasi.Compile(ctx, wasi.CompileParams{
-		Wasm:            wasm,
-		CacheDir:        cache.fsRoot,
-		MaxMemoryMib:    attrs.MaxMemoryMib,
-		HostFunctionMap: attrs.HostFunctionMap,
+		mod := &instance
+		cache.mods.Store(key, weak.Make(mod))
+
+		return mod, nil
 	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to compile module: %w", err)
-	}
-
-	mod.Instance = weak.Make(&instance)
-
-	return &instance, nil
 }
 
 type ErrDisallowedModule string
@@ -188,65 +190,101 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mo
 		}
 	}()
 
-	if sha1, ok := cache.shas.Load(params.URL); ok {
-		if mod := cache.pullFromCache(moduleKey{id: sha1, maxMemoryMib: params.Attrs.MaxMemoryMib}); mod != nil {
-			return mod, nil
+	lookup := func() *wasi.Module {
+		if sha1, ok := cache.shas.Load(params.URL); ok {
+			return cache.pullFromCache(moduleKey{id: sha1, maxMemoryMib: params.Attrs.MaxMemoryMib})
 		}
+		return nil
+	}
+	if mod := lookup(); mod != nil {
+		return mod, nil
 	}
 
-	mutex, _ := cache.locks.LoadOrStore(params.URL, new(sync.Mutex))
-
-	mutex.Lock()
-	defer mutex.Unlock()
-
-	if sha1, ok := cache.shas.Load(params.URL); ok {
-		if mod := cache.pullFromCache(moduleKey{id: sha1, maxMemoryMib: params.Attrs.MaxMemoryMib}); mod != nil {
-			return mod, nil
+	return cache.singleflight(ctx, urlKey{url: params.URL, maxMemoryMib: params.Attrs.MaxMemoryMib}, lookup, func() (*wasi.Module, error) {
+		wasm, fromDisk, err := cache.loadWasm(ctx, params.URL, params.Insecure)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load remote wasm: %w", err)
 		}
-	}
 
-	wasm, fromDisk, err := cache.loadWasm(ctx, params.URL, params.Insecure)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load remote wasm: %w", err)
-	}
-
-	if expected := cmp.Or(params.Checksum, internal.ChecksumFromPath(params.URL)); expected != "" {
-		if actual := internal.SHA256HexString(wasm); !strings.EqualFold(expected, actual) {
-			return nil, fmt.Errorf("failed to verify checksum for module: expected %q but got %q", expected, actual)
+		if expected := cmp.Or(params.Checksum, internal.ChecksumFromPath(params.URL)); expected != "" {
+			if actual := internal.SHA256HexString(wasm); !strings.EqualFold(expected, actual) {
+				return nil, fmt.Errorf("failed to verify checksum for module: expected %q but got %q", expected, actual)
+			}
 		}
-	}
 
-	if len(cache.keys) > 0 && (len(cache.allowList) == 0 || !cache.allowList.Match(params.URL)) {
-		if err := xcrypto.VerifyModule(cache.keys, wasm); err != nil {
-			return nil, fmt.Errorf("failed to verify module: %w", err)
+		if len(cache.keys) > 0 && (len(cache.allowList) == 0 || !cache.allowList.Match(params.URL)) {
+			if err := xcrypto.VerifyModule(cache.keys, wasm); err != nil {
+				return nil, fmt.Errorf("failed to verify module: %w", err)
+			}
 		}
-	}
 
-	if !fromDisk {
-		if err := cache.toDisk(params.URL, wasm); err != nil {
-			return nil, fmt.Errorf("failed to cache module on disk: %w", err)
+		if !fromDisk {
+			if err := cache.toDisk(params.URL, wasm); err != nil {
+				return nil, fmt.Errorf("failed to cache module on disk: %w", err)
+			}
 		}
-	}
 
-	key := moduleKey{id: internal.SHA1HexString(wasm), maxMemoryMib: params.Attrs.MaxMemoryMib}
+		key := moduleKey{id: internal.SHA1HexString(wasm), maxMemoryMib: params.Attrs.MaxMemoryMib}
 
-	module, err := cache.fromSource(ctx, key, wasm, params.Attrs)
-	if err != nil {
-		return nil, err
-	}
+		module, err := cache.fromSource(ctx, key, wasm, params.Attrs)
+		if err != nil {
+			return nil, err
+		}
 
-	cache.lru.Insert(key, module)
-	cache.shas.Store(params.URL, key.id)
+		cache.lru.Insert(key, module)
+		cache.shas.Store(params.URL, key.id)
 
-	return module, nil
+		return module, nil
+	})
 }
 
-func (cache ModuleCache) fsPath(uri string) string {
+// singleflight returns lookup() if it finds a module, and otherwise runs fn at most once at a time per key.
+// Waiters honor their own ctx. When the leader fails, waiters retry themselves: the failure may be specific
+// to the leader (its context was canceled, or it requested a different checksum).
+func (cache *ModuleCache) singleflight(ctx context.Context, key any, lookup func() *wasi.Module, fn func() (*wasi.Module, error)) (*wasi.Module, error) {
+	for {
+		cache.flightMu.Lock()
+		if mod := lookup(); mod != nil {
+			cache.flightMu.Unlock()
+			return mod, nil
+		}
+		if p, ok := cache.pending[key]; ok {
+			cache.flightMu.Unlock()
+			select {
+			case <-p.done:
+				if p.err == nil {
+					return p.mod, nil
+				}
+				continue
+			case <-ctx.Done():
+				return nil, context.Cause(ctx)
+			}
+		}
+		p := &pendingCompile{done: make(chan struct{})}
+		cache.pending[key] = p
+		cache.flightMu.Unlock()
+
+		func() {
+			defer func() {
+				cache.flightMu.Lock()
+				delete(cache.pending, key)
+				cache.flightMu.Unlock()
+				close(p.done)
+			}()
+			p.err = errors.New("module compilation panicked") // overwritten unless fn panics
+			p.mod, p.err = fn()
+		}()
+
+		return p.mod, p.err
+	}
+}
+
+func (cache *ModuleCache) fsPath(uri string) string {
 	return filepath.Join(cache.fsRoot, internal.SHA1HexString([]byte(uri)))
 }
 
 // toDisk atomically writes the gzipped wasm to the fs cache so that readers never observe a partial file.
-func (cache ModuleCache) toDisk(url string, wasm []byte) error {
+func (cache *ModuleCache) toDisk(url string, wasm []byte) error {
 	var (
 		compressed bytes.Buffer
 		gw         = gzip.NewWriter(&compressed)
@@ -283,17 +321,15 @@ func (cache ModuleCache) toDisk(url string, wasm []byte) error {
 	return nil
 }
 
-func (cache ModuleCache) pullFromCache(key moduleKey) *wasi.Module {
+func (cache *ModuleCache) pullFromCache(key moduleKey) *wasi.Module {
 	if mod, ok := cache.lru.Find(key); ok && mod != nil {
 		return mod
 	}
-	if cachedMod, _ := cache.mods.Load(key); cachedMod != nil {
-		mod := cachedMod.Reference()
-		if mod == nil {
-			return nil
+	if ptr, ok := cache.mods.Load(key); ok {
+		if mod := ptr.Value(); mod != nil {
+			cache.lru.Insert(key, mod) // promote weak pool hits back into the lru
+			return mod
 		}
-		cache.lru.Insert(key, mod) // promote weak pool hits back into the lru
-		return mod
 	}
 	return nil
 }

@@ -1,11 +1,13 @@
 package cache
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -274,4 +276,124 @@ func TestWeakPoolHitPromotesToLRU(t *testing.T) {
 
 	require.False(t, collected(ptr), "weak pool hit must promote the module back into the lru")
 	runtime.KeepAlive(cache)
+}
+
+func TestConcurrentLoadsCompileOnce(t *testing.T) {
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		time.Sleep(20 * time.Millisecond) // widen the window for concurrent callers
+		_, _ = w.Write(testWasm("url"))
+	}))
+	defer server.Close()
+
+	cache := NewModuleCache(8, t.TempDir(), nil, nil)
+
+	run := func(fn func() (*wasi.Module, error)) []*wasi.Module {
+		var (
+			wg   sync.WaitGroup
+			mods = make([]*wasi.Module, 16)
+		)
+		for i := range mods {
+			wg.Go(func() {
+				mod, err := fn()
+				if err != nil {
+					t.Error(err)
+				}
+				mods[i] = mod
+			})
+		}
+		wg.Wait()
+		return mods
+	}
+
+	for _, mods := range [][]*wasi.Module{
+		run(func() (*wasi.Module, error) {
+			return cache.FromSource(t.Context(), testWasm("src"), ModuleAttrs{})
+		}),
+		run(func() (*wasi.Module, error) {
+			return cache.FromURL(t.Context(), FromURLParams{URL: server.URL})
+		}),
+	} {
+		for _, mod := range mods {
+			require.Same(t, mods[0], mod, "concurrent callers compiled more than once")
+		}
+	}
+	require.EqualValues(t, 1, requests.Load(), "concurrent callers downloaded more than once")
+}
+
+func TestWaiterHonorsContext(t *testing.T) {
+	unblock := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-unblock
+		_, _ = w.Write(testWasm("a"))
+	}))
+	defer server.Close()
+
+	cache := NewModuleCache(0, t.TempDir(), nil, nil)
+
+	leader := make(chan error, 1)
+	go func() {
+		_, err := cache.FromURL(t.Context(), FromURLParams{URL: server.URL})
+		leader <- err
+	}()
+
+	waitPending(t, cache)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	_, err := cache.FromURL(ctx, FromURLParams{URL: server.URL})
+	require.ErrorIs(t, err, context.DeadlineExceeded, "waiter must not block on the leader's compile")
+
+	close(unblock)
+	require.NoError(t, <-leader)
+}
+
+func TestCanceledLeaderDoesNotFailWaiter(t *testing.T) {
+	var (
+		unblock = make(chan struct{})
+		once    sync.Once
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+			_, _ = w.Write(testWasm("a"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer once.Do(func() { close(unblock) })
+
+	cache := NewModuleCache(0, t.TempDir(), nil, nil)
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	leader := make(chan error, 1)
+	go func() {
+		_, err := cache.FromURL(leaderCtx, FromURLParams{URL: server.URL})
+		leader <- err
+	}()
+
+	waitPending(t, cache)
+
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := cache.FromURL(t.Context(), FromURLParams{URL: server.URL})
+		waiter <- err
+	}()
+	time.Sleep(20 * time.Millisecond) // let the waiter block on the leader
+
+	cancelLeader()
+	require.ErrorIs(t, <-leader, context.Canceled)
+
+	once.Do(func() { close(unblock) })
+	require.NoError(t, <-waiter, "waiter must retry when the leader's own context is canceled")
+}
+
+func waitPending(t *testing.T, cache *ModuleCache) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		cache.flightMu.Lock()
+		defer cache.flightMu.Unlock()
+		return len(cache.pending) == 1
+	}, 5*time.Second, time.Millisecond)
 }
