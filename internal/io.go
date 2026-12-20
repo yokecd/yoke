@@ -71,11 +71,11 @@ func JSONReader(value any) io.Reader {
 	return bytes.NewReader(data)
 }
 
-func Gunzip(r io.Reader) (compressed []byte, err error) {
+func Gunzip(r io.Reader) (data []byte, err error) {
 	gr, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
 	}
-	defer func() { err = xerr.Join(gr.Close()) }()
+	defer func() { err = xerr.Join(err, gr.Close()) }()
 	return io.ReadAll(gr)
 }
