@@ -77,13 +77,31 @@ func (cache *ModuleCache) All() iter.Seq[*wasi.Module] {
 
 func (cache *ModuleCache) FromSource(ctx context.Context, wasm []byte, attrs ModuleAttrs) (*wasi.Module, error) {
 	key := moduleKey{id: internal.SHA1HexString(wasm), maxMemoryMib: attrs.MaxMemoryMib}
-	mod, _ := cache.mods.LoadOrStore(key, &CachedModule{mutex: sync.RWMutex{}})
-	if instance := mod.Instance.Value(); instance != nil {
-		return instance, nil
+	if mod := cache.pullFromCache(key); mod != nil {
+		return mod, nil
 	}
+
+	mod, _, err := cache.fromSource(ctx, key, wasm, attrs)
+	if err != nil {
+		return nil, err
+	}
+
+	cache.lru.Insert(key, mod)
+
+	return mod, nil
+}
+
+// fromSource compiles wasm into the weak pool under key without pinning it in the lru,
+// so that FromURL only spends a single lru slot on its url key.
+func (cache *ModuleCache) fromSource(ctx context.Context, key moduleKey, wasm []byte, attrs ModuleAttrs) (*wasi.Module, *CachedModule, error) {
+	mod, _ := cache.mods.LoadOrStore(key, &CachedModule{mutex: sync.RWMutex{}})
 
 	mod.mutex.Lock()
 	defer mod.mutex.Unlock()
+
+	if instance := mod.Instance.Value(); instance != nil {
+		return instance, mod, nil
+	}
 
 	instance, err := wasi.Compile(ctx, wasi.CompileParams{
 		Wasm:            wasm,
@@ -92,12 +110,12 @@ func (cache *ModuleCache) FromSource(ctx context.Context, wasm []byte, attrs Mod
 		HostFunctionMap: attrs.HostFunctionMap,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to compile module: %w", err)
+		return nil, nil, fmt.Errorf("failed to compile module: %w", err)
 	}
 
 	mod.Instance = weak.Make(&instance)
 
-	return &instance, nil
+	return &instance, mod, nil
 }
 
 type ErrDisallowedModule string
@@ -200,14 +218,13 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mo
 		}
 	}
 
-	module, err := cache.FromSource(ctx, wasm, params.Attrs)
+	module, cachedMod, err := cache.fromSource(ctx, moduleKey{id: internal.SHA1HexString(wasm), maxMemoryMib: params.Attrs.MaxMemoryMib}, wasm, params.Attrs)
 	if err != nil {
 		return nil, err
 	}
 
 	cache.lru.Insert(key, module)
 
-	cachedMod, _ := cache.mods.Load(moduleKey{id: internal.SHA1HexString(wasm), maxMemoryMib: params.Attrs.MaxMemoryMib})
 	cache.mods.Store(key, cachedMod)
 
 	return module, nil
@@ -261,8 +278,12 @@ func (cache ModuleCache) pullFromCache(key moduleKey) *wasi.Module {
 	}
 	if cachedMod, _ := cache.mods.Load(key); cachedMod != nil {
 		cachedMod.mutex.RLock()
-		defer cachedMod.mutex.RUnlock()
-		return cachedMod.Instance.Value()
+		mod := cachedMod.Instance.Value()
+		cachedMod.mutex.RUnlock()
+		if mod != nil {
+			cache.lru.Insert(key, mod) // promote weak pool hits back into the lru
+			return mod
+		}
 	}
 	return nil
 }
