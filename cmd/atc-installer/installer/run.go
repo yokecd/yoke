@@ -39,6 +39,7 @@ type Config struct {
 	Verbose                bool              `json:"verbose,omitzero" Description:"verbose logging"`
 	Concurrency            int               `json:"concurrency,omitzero" Description:"number of workers to process reconciliation events. Defaults to GOMAXPROCS if unset"`
 	CacheFS                string            `json:"cacheFS,omitzero" Description:"controls location to mount empty dir for wasm module fs cache. Defaults to /tmp if unset"`
+	CacheLRUCapacity       int               `json:"cacheLRUCapacity,omitzero" Description:"sets the capacity of the lru module cache. If negative disables the cache."`
 	ModuleAllowList        []string          `json:"moduleAllowList,omitzero" Description:"list of patterns that define the module allow-list. If empty all modules are allowed."`
 	ModuleVerificationKeys []string          `json:"moduleVerificationKeys,omitzero" Description:"list of public keys uses to verify modules. Allowlist takes precedence."`
 	DisableCustomReadiness bool              `json:"disableCustomReadiness" Description:"omit loading custom readiness definition from in-cluster configmaps."`
@@ -192,6 +193,13 @@ func Run(cfg Config) (flight.Stages, error) {
 		{Name: "VERBOSE", Value: strconv.FormatBool(cfg.Verbose)},
 		{Name: "CACHE_FS", Value: cfg.CacheFS},
 		{Name: "DISABLE_CUSTOM_READINESS", Value: strconv.FormatBool(cfg.DisableCustomReadiness)},
+	}
+
+	if capacity := cfg.CacheLRUCapacity; capacity != 0 {
+		environment = append(environment, corev1.EnvVar{
+			Name:  "CACHE_LRU_CAPACITY",
+			Value: strconv.Itoa(capacity),
+		})
 	}
 
 	if len(cfg.ModuleAllowList) > 0 {

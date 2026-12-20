@@ -96,7 +96,7 @@ func startServer(t testing.TB, svc *Service) pluginconnect.ConfigManagementPlugi
 		svc = &Service{}
 	}
 	if svc.ModuleCache == nil {
-		svc.ModuleCache = cache.NewModuleCache(t.TempDir(), nil, nil)
+		svc.ModuleCache = cache.NewModuleCache(0, t.TempDir(), nil, nil)
 	}
 	if svc.HostFuncs == nil {
 		svc.HostFuncs = host.BuildFunctionMap(svc.Client)
