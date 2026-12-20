@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"weak"
 
 	"github.com/davidmdm/x/xsync"
@@ -27,24 +26,28 @@ type moduleKey struct {
 	maxMemoryMib uint32
 }
 
-// urlKey identifies an in-flight FromURL load so concurrent requests for the same URL download it once.
-type urlKey struct {
-	url          string
-	maxMemoryMib uint32
+func (key moduleKey) String() string {
+	return fmt.Sprintf("%s/%d", key.id, key.maxMemoryMib)
 }
 
-type pendingCompile struct {
-	done chan struct{}
-	mod  *wasi.Module
-	err  error
+type ModuleAttrs struct {
+	MaxMemoryMib    uint32
+	HostFunctionMap map[string]any
+}
+
+type loadResult struct {
+	wasm     []byte
+	fromDisk bool
 }
 
 type ModuleCache struct {
-	lru      *LRU[moduleKey, *wasi.Module]
-	mods     *xsync.Map[moduleKey, weak.Pointer[wasi.Module]]
-	shas     *xsync.Map[string, string]
-	flightMu sync.Mutex
-	pending  map[any]*pendingCompile
+	lru  *LRU[moduleKey, *wasi.Module]
+	mods *xsync.Map[moduleKey, weak.Pointer[wasi.Module]]
+	shas *xsync.Map[string, string]
+
+	loads    *singleFlightGroup[loadResult]
+	writes   *singleFlightGroup[struct{}]
+	compiles *singleFlightGroup[*wasi.Module]
 
 	fsRoot    string
 	allowList internal.Globs
@@ -56,16 +59,13 @@ func NewModuleCache(lruCapacity int, fsRoot string, globs internal.Globs, keys x
 		lru:       MakeLRU[moduleKey, *wasi.Module](lruCapacity),
 		mods:      new(xsync.Map[moduleKey, weak.Pointer[wasi.Module]]),
 		shas:      new(xsync.Map[string, string]),
-		pending:   map[any]*pendingCompile{},
+		loads:     new(singleFlightGroup[loadResult]),
+		compiles:  new(singleFlightGroup[*wasi.Module]),
+		writes:    new(singleFlightGroup[struct{}]),
 		fsRoot:    fsRoot,
 		allowList: globs,
 		keys:      keys,
 	}
-}
-
-type ModuleAttrs struct {
-	MaxMemoryMib    uint32
-	HostFunctionMap map[string]any
 }
 
 func (cache *ModuleCache) All() iter.Seq[*wasi.Module] {
@@ -103,14 +103,13 @@ func (cache *ModuleCache) FromSource(ctx context.Context, wasm []byte, attrs Mod
 
 // fromSource compiles wasm into the weak pool under key without pinning it in the lru.
 // Callers are responsible for inserting the module into the lru.
-func (cache *ModuleCache) fromSource(ctx context.Context, key moduleKey, wasm []byte, attrs ModuleAttrs) (*wasi.Module, error) {
-	lookup := func() *wasi.Module {
-		if ptr, ok := cache.mods.Load(key); ok {
-			return ptr.Value()
+func (cache *ModuleCache) fromSource(ctx context.Context, modKey moduleKey, wasm []byte, attrs ModuleAttrs) (*wasi.Module, error) {
+	return cache.compiles.Do(ctx, modKey.String(), func(ctx context.Context, key string) (*wasi.Module, error) {
+		if ptr, ok := cache.mods.Load(modKey); ok {
+			if instance := ptr.Value(); instance != nil {
+				return instance, nil
+			}
 		}
-		return nil
-	}
-	return cache.singleflight(ctx, key, lookup, func() (*wasi.Module, error) {
 		instance, err := wasi.Compile(ctx, wasi.CompileParams{
 			Wasm:            wasm,
 			CacheDir:        cache.fsRoot,
@@ -121,10 +120,9 @@ func (cache *ModuleCache) fromSource(ctx context.Context, key moduleKey, wasm []
 			return nil, fmt.Errorf("failed to compile module: %w", err)
 		}
 
-		mod := &instance
-		cache.mods.Store(key, weak.Make(mod))
+		cache.mods.Store(modKey, weak.Make(&instance))
 
-		return mod, nil
+		return &instance, nil
 	})
 }
 
@@ -143,20 +141,19 @@ func IsDisallowedModuleError(err error) bool {
 	return errors.Is(err, ErrDisallowedModule(""))
 }
 
-func (cache *ModuleCache) loadWasm(ctx context.Context, uri string, insecure bool) (data []byte, fromDisk bool, err error) {
+func (cache *ModuleCache) loadWasm(ctx context.Context, uri string, insecure bool) (result loadResult, err error) {
 	if compressed, err := os.ReadFile(cache.fsPath(uri)); err == nil {
 		if data, err := internal.Gunzip(bytes.NewReader(compressed)); err == nil {
-			return data, true, nil
+			return loadResult{wasm: data, fromDisk: true}, nil
 		}
-		// Corrupt cached file on disk: fall through to re-fetch and atomically replace it.
 	}
 
-	data, err = yoke.LoadWasmFromURL(ctx, uri, insecure)
+	data, err := yoke.LoadWasmFromURL(ctx, uri, insecure)
 	if err != nil {
-		return nil, false, fmt.Errorf("failed to load wasm: %w", err)
+		return loadResult{}, fmt.Errorf("failed to load wasm: %w", err)
 	}
 
-	return data, false, nil
+	return loadResult{wasm: data, fromDisk: false}, nil
 }
 
 type FromURLParams struct {
@@ -190,93 +187,50 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mo
 		}
 	}()
 
-	lookup := func() *wasi.Module {
-		if sha1, ok := cache.shas.Load(params.URL); ok {
-			return cache.pullFromCache(moduleKey{id: sha1, maxMemoryMib: params.Attrs.MaxMemoryMib})
+	if sha1, ok := cache.shas.Load(params.URL); ok {
+		if mod := cache.pullFromCache(moduleKey{id: sha1, maxMemoryMib: params.Attrs.MaxMemoryMib}); mod != nil {
+			return mod, err
 		}
-		return nil
-	}
-	if mod := lookup(); mod != nil {
-		return mod, nil
 	}
 
-	return cache.singleflight(ctx, urlKey{url: params.URL, maxMemoryMib: params.Attrs.MaxMemoryMib}, lookup, func() (*wasi.Module, error) {
-		wasm, fromDisk, err := cache.loadWasm(ctx, params.URL, params.Insecure)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load remote wasm: %w", err)
-		}
-
-		if expected := cmp.Or(params.Checksum, internal.ChecksumFromPath(params.URL)); expected != "" {
-			if actual := internal.SHA256HexString(wasm); !strings.EqualFold(expected, actual) {
-				return nil, fmt.Errorf("failed to verify checksum for module: expected %q but got %q", expected, actual)
-			}
-		}
-
-		if len(cache.keys) > 0 && (len(cache.allowList) == 0 || !cache.allowList.Match(params.URL)) {
-			if err := xcrypto.VerifyModule(cache.keys, wasm); err != nil {
-				return nil, fmt.Errorf("failed to verify module: %w", err)
-			}
-		}
-
-		if !fromDisk {
-			if err := cache.toDisk(params.URL, wasm); err != nil {
-				return nil, fmt.Errorf("failed to cache module on disk: %w", err)
-			}
-		}
-
-		key := moduleKey{id: internal.SHA1HexString(wasm), maxMemoryMib: params.Attrs.MaxMemoryMib}
-
-		module, err := cache.fromSource(ctx, key, wasm, params.Attrs)
-		if err != nil {
-			return nil, err
-		}
-
-		cache.lru.Insert(key, module)
-		cache.shas.Store(params.URL, key.id)
-
-		return module, nil
+	loadResult, err := cache.loads.Do(ctx, params.URL, func(ctx context.Context, url string) (loadResult, error) {
+		return cache.loadWasm(ctx, url, params.Insecure)
 	})
-}
-
-// singleflight returns lookup() if it finds a module, and otherwise runs fn at most once at a time per key.
-// Waiters honor their own ctx. When the leader fails, waiters retry themselves: the failure may be specific
-// to the leader (its context was canceled, or it requested a different checksum).
-func (cache *ModuleCache) singleflight(ctx context.Context, key any, lookup func() *wasi.Module, fn func() (*wasi.Module, error)) (*wasi.Module, error) {
-	for {
-		cache.flightMu.Lock()
-		if mod := lookup(); mod != nil {
-			cache.flightMu.Unlock()
-			return mod, nil
-		}
-		if p, ok := cache.pending[key]; ok {
-			cache.flightMu.Unlock()
-			select {
-			case <-p.done:
-				if p.err == nil {
-					return p.mod, nil
-				}
-				continue
-			case <-ctx.Done():
-				return nil, context.Cause(ctx)
-			}
-		}
-		p := &pendingCompile{done: make(chan struct{})}
-		cache.pending[key] = p
-		cache.flightMu.Unlock()
-
-		func() {
-			defer func() {
-				cache.flightMu.Lock()
-				delete(cache.pending, key)
-				cache.flightMu.Unlock()
-				close(p.done)
-			}()
-			p.err = errors.New("module compilation panicked") // overwritten unless fn panics
-			p.mod, p.err = fn()
-		}()
-
-		return p.mod, p.err
+	if err != nil {
+		return nil, fmt.Errorf("failed to load wasm from %q: %w", params.URL, err)
 	}
+
+	if len(cache.keys) > 0 && (len(cache.allowList) == 0 || !cache.allowList.Match(params.URL)) {
+		if err := xcrypto.VerifyModule(cache.keys, loadResult.wasm); err != nil {
+			return nil, fmt.Errorf("failed to verify module: %w", err)
+		}
+	}
+
+	if expected := cmp.Or(params.Checksum, internal.ChecksumFromPath(params.URL)); expected != "" {
+		if actual := internal.SHA256HexString(loadResult.wasm); !strings.EqualFold(expected, actual) {
+			return nil, fmt.Errorf("failed to verify checksum for module: expected %q but got %q", expected, actual)
+		}
+	}
+
+	if !loadResult.fromDisk {
+		if _, err := cache.writes.Do(ctx, params.URL, func(ctx context.Context, url string) (struct{}, error) {
+			return struct{}{}, cache.toDisk(url, loadResult.wasm)
+		}); err != nil {
+			return nil, fmt.Errorf("failed to cache module on disk: %w", err)
+		}
+	}
+
+	modKey := moduleKey{id: internal.SHA1HexString(loadResult.wasm), maxMemoryMib: params.Attrs.MaxMemoryMib}
+
+	module, err := cache.fromSource(ctx, modKey, loadResult.wasm, params.Attrs)
+	if err != nil {
+		return nil, err
+	}
+
+	cache.lru.Insert(modKey, module)
+	cache.shas.Store(params.URL, modKey.id)
+
+	return module, nil
 }
 
 func (cache *ModuleCache) fsPath(uri string) string {
@@ -285,35 +239,24 @@ func (cache *ModuleCache) fsPath(uri string) string {
 
 // toDisk atomically writes the gzipped wasm to the fs cache so that readers never observe a partial file.
 func (cache *ModuleCache) toDisk(url string, wasm []byte) error {
-	var (
-		compressed bytes.Buffer
-		gw         = gzip.NewWriter(&compressed)
-	)
-	if _, err := gw.Write(wasm); err != nil {
-		return fmt.Errorf("failed to gzip wasm data: %w", err)
-	}
-	if err := gw.Close(); err != nil {
-		return fmt.Errorf("failed to close gzip writer: %w", err)
-	}
-
 	dst := cache.fsPath(url)
 
 	tmp, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
 	}
-	defer os.Remove(tmp.Name()) // no-op after a successful rename
+	defer os.Remove(tmp.Name())
 
-	if _, err := tmp.Write(compressed.Bytes()); err != nil {
-		tmp.Close()
-		return fmt.Errorf("failed to write gzip wasm to cache: %w", err)
+	gw := gzip.NewWriter(tmp)
+
+	if _, err := gw.Write(wasm); err != nil {
+		return fmt.Errorf("failed to gzip wasm data: %w", err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
-		return fmt.Errorf("failed to chmod cache file: %w", err)
+	if err := gw.Close(); err != nil {
+		return fmt.Errorf("failed to close gzip writer: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("failed to close cache file: %w", err)
+		return fmt.Errorf("failed to close temporary wasm cache destination: %w", err)
 	}
 	if err := os.Rename(tmp.Name(), dst); err != nil {
 		return fmt.Errorf("failed to move cache file into place: %w", err)
