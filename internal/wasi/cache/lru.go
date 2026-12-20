@@ -52,17 +52,19 @@ func (lru *LRU[K, T]) Insert(key K, value T) {
 	}
 }
 
+func (lru *LRU[K, T]) snapshot() []node[K, T] {
+	lru.Lock()
+	defer lru.Unlock()
+	var snapshot []node[K, T]
+	for node := range lru.nodes() {
+		snapshot = append(snapshot, *node)
+	}
+	return snapshot
+}
+
 func (lru *LRU[K, T]) All() iter.Seq2[K, T] {
 	return func(yield func(K, T) bool) {
-		// Snapshot under the lock and yield without it so callers may call back into the lru.
-		lru.Lock()
-		var snapshot []node[K, T]
-		for node := range lru.nodes() {
-			snapshot = append(snapshot, *node)
-		}
-		lru.Unlock()
-
-		for _, node := range snapshot {
+		for _, node := range lru.snapshot() {
 			if !yield(node.key, node.value) {
 				return
 			}
