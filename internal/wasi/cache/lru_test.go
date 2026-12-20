@@ -2,8 +2,10 @@ package cache
 
 import (
 	"slices"
+	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -127,4 +129,47 @@ func TestLruCache(t *testing.T) {
 		}
 		require.Equal(t, []int{2}, got)
 	})
+}
+
+func TestLruConcurrentAccess(t *testing.T) {
+	const (
+		workers = 8
+		keys    = 16
+		rounds  = 200
+	)
+
+	cache := MakeLRU[int, int](keys)
+
+	// Every value encodes its key so a write landing on the wrong node is detectable.
+	value := func(key, round int) int { return key*1_000_000 + round }
+
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for round := range rounds {
+				shared := round % keys              // all workers race on the same new key
+				distinct := (worker + round) % keys // workers spread over distinct keys
+				cache.Insert(shared, value(shared, round))
+				cache.Insert(distinct, value(distinct, round))
+				cache.Find((round * 7) % keys)
+				for k, v := range cache.All() {
+					cache.Find(k) // calling back into the lru while iterating must not deadlock
+					_ = v
+				}
+				for range cache.Values() {
+				}
+				assert.LessOrEqual(t, cache.Length(), keys)
+			}
+		})
+	}
+	wg.Wait()
+
+	seen := map[int]bool{}
+	for k, v := range cache.All() {
+		require.False(t, seen[k], "duplicate key %d", k)
+		seen[k] = true
+		require.Equal(t, k, v/1_000_000, "key %d holds a value written for another key", k)
+	}
+	require.Len(t, seen, keys)
+	require.Equal(t, keys, cache.Length())
 }
