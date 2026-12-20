@@ -27,13 +27,13 @@ func (lru *LRU[K, T]) Insert(key K, value T) {
 		return
 	}
 
-	if _, ok := lru.Find(key); ok {
+	lru.Lock()
+	defer lru.Unlock()
+
+	if _, ok := lru.findLocked(key); ok {
 		lru.head.value = value
 		return
 	}
-
-	lru.Lock()
-	defer lru.Unlock()
 
 	head := &node[K, T]{key: key, value: value}
 	if lru.head != nil {
@@ -54,7 +54,15 @@ func (lru *LRU[K, T]) Insert(key K, value T) {
 
 func (lru *LRU[K, T]) All() iter.Seq2[K, T] {
 	return func(yield func(K, T) bool) {
+		// Snapshot under the lock and yield without it so callers may call back into the lru.
+		lru.Lock()
+		var snapshot []node[K, T]
 		for node := range lru.nodes() {
+			snapshot = append(snapshot, *node)
+		}
+		lru.Unlock()
+
+		for _, node := range snapshot {
 			if !yield(node.key, node.value) {
 				return
 			}
@@ -73,6 +81,9 @@ func (lru *LRU[K, T]) Values() iter.Seq[T] {
 }
 
 func (lru *LRU[K, T]) Length() int {
+	lru.Lock()
+	defer lru.Unlock()
+
 	var count int
 	for range lru.nodes() {
 		count++
@@ -94,6 +105,11 @@ func (lru *LRU[K, T]) Find(key K) (value T, ok bool) {
 	lru.Lock()
 	defer lru.Unlock()
 
+	return lru.findLocked(key)
+}
+
+// findLocked is Find for callers that already hold the lock.
+func (lru *LRU[K, T]) findLocked(key K) (value T, ok bool) {
 	for node := range lru.nodes() {
 		if node.key != key {
 			continue

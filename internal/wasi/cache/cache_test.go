@@ -4,10 +4,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 
@@ -198,4 +200,78 @@ func TestMaxMemoryVariantsCoexist(t *testing.T) {
 			}
 		})
 	}
+}
+
+// collected reports whether ptr was garbage collected after a few GC cycles.
+func collected[T any](ptr weak.Pointer[T]) bool {
+	for range 5 {
+		runtime.GC()
+		if ptr.Value() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFromSourcePinsInLRU(t *testing.T) {
+	cache := NewModuleCache(1, t.TempDir(), nil, nil)
+
+	ptr := func() weak.Pointer[wasi.Module] {
+		mod, err := cache.FromSource(t.Context(), testWasm("a"), ModuleAttrs{})
+		require.NoError(t, err)
+		return weak.Make(mod)
+	}()
+
+	require.False(t, collected(ptr), "lru must keep FromSource modules alive across GC")
+
+	hit, err := cache.FromSource(t.Context(), testWasm("a"), ModuleAttrs{})
+	require.NoError(t, err)
+	require.Same(t, ptr.Value(), hit)
+}
+
+func TestFromURLUsesOneLRUSlot(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(testWasm(r.URL.Path))
+	}))
+	defer server.Close()
+
+	const capacity = 3
+	cache := NewModuleCache(capacity, t.TempDir(), nil, nil)
+
+	var ptrs []weak.Pointer[wasi.Module]
+	for i := range capacity {
+		ptrs = append(ptrs, func() weak.Pointer[wasi.Module] {
+			mod, err := cache.FromURL(t.Context(), FromURLParams{URL: server.URL + "/" + string(rune('a'+i))})
+			require.NoError(t, err)
+			return weak.Make(mod)
+		}())
+	}
+
+	require.Equal(t, capacity, cache.lru.Length())
+	for i, ptr := range ptrs {
+		require.False(t, collected(ptr), "module %d evicted: FromURL must occupy a single lru slot", i)
+	}
+	runtime.KeepAlive(cache)
+}
+
+func TestWeakPoolHitPromotesToLRU(t *testing.T) {
+	cache := NewModuleCache(1, t.TempDir(), nil, nil)
+
+	ptr := func() weak.Pointer[wasi.Module] {
+		mod, err := cache.FromSource(t.Context(), testWasm("a"), ModuleAttrs{})
+		require.NoError(t, err)
+
+		// Evict a from the lru into the weak pool while still holding it.
+		_, err = cache.FromSource(t.Context(), testWasm("b"), ModuleAttrs{})
+		require.NoError(t, err)
+
+		hit, err := cache.FromSource(t.Context(), testWasm("a"), ModuleAttrs{})
+		require.NoError(t, err)
+		require.Same(t, mod, hit)
+
+		return weak.Make(mod)
+	}()
+
+	require.False(t, collected(ptr), "weak pool hit must promote the module back into the lru")
+	runtime.KeepAlive(cache)
 }
