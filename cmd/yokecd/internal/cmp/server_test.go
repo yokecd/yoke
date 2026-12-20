@@ -226,6 +226,6 @@ func main() { fmt.Println(` + "`" + `[{"apiVersion":"v1","kind":"ConfigMap","met
 
 		// The server's own error arrives (with the deadline code), not the client-side deadline.
 		require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(err), err)
-		require.ErrorContains(t, err, "failed to execute flight wasm: failed to load remote wasm")
+		require.ErrorContains(t, err, "failed to execute flight wasm: failed to load wasm from")
 	})
 }
