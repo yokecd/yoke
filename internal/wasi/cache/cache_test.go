@@ -392,8 +392,6 @@ func TestCanceledLeaderDoesNotFailWaiter(t *testing.T) {
 func waitPending(t *testing.T, cache *ModuleCache) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		cache.flightMu.Lock()
-		defer cache.flightMu.Unlock()
-		return len(cache.pending) == 1
+		return cache.loads.flights.Len() == 1
 	}, 5*time.Second, time.Millisecond)
 }
