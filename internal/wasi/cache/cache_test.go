@@ -33,7 +33,7 @@ func TestFromURLDiskHitDoesNotRewrite(t *testing.T) {
 	dir := t.TempDir()
 
 	fetch := func() {
-		cache := NewModuleCache(dir, nil, nil)
+		cache := NewModuleCache(0, dir, nil, nil)
 		_, err := cache.FromURL(t.Context(), FromURLParams{URL: server.URL})
 		require.NoError(t, err)
 	}
@@ -41,7 +41,7 @@ func TestFromURLDiskHitDoesNotRewrite(t *testing.T) {
 	fetch()
 	require.EqualValues(t, 1, requests.Load())
 
-	path := NewModuleCache(dir, nil, nil).fsPath(server.URL)
+	path := NewModuleCache(0, dir, nil, nil).fsPath(server.URL)
 	before, err := os.Stat(path)
 	require.NoError(t, err)
 
@@ -70,7 +70,7 @@ func TestDiskCacheCorruptFileRefetches(t *testing.T) {
 	defer server.Close()
 
 	dir := t.TempDir()
-	cache := NewModuleCache(dir, nil, nil)
+	cache := NewModuleCache(0, dir, nil, nil)
 	require.NoError(t, os.WriteFile(cache.fsPath(server.URL), []byte("not-gzip"), 0o600))
 
 	mod, err := cache.FromURL(t.Context(), FromURLParams{URL: server.URL})
@@ -79,7 +79,7 @@ func TestDiskCacheCorruptFileRefetches(t *testing.T) {
 	require.EqualValues(t, 1, requests.Load())
 
 	// Disk file should now be healed and serve a fresh cache without hitting the network.
-	cache2 := NewModuleCache(dir, nil, nil)
+	cache2 := NewModuleCache(0, dir, nil, nil)
 	mod2, err := cache2.FromURL(t.Context(), FromURLParams{URL: server.URL})
 	require.NoError(t, err)
 	require.NotNil(t, mod2)
@@ -92,7 +92,7 @@ func TestFromURLChecksAllowListAndChecksumOnCacheHit(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cache := NewModuleCache(t.TempDir(), internal.Globs{server.URL}, nil)
+	cache := NewModuleCache(0, t.TempDir(), internal.Globs{server.URL}, nil)
 
 	sha := internal.SHA256HexString(testWasm("a"))
 
@@ -106,7 +106,7 @@ func TestFromURLChecksAllowListAndChecksumOnCacheHit(t *testing.T) {
 	_, err = cache.FromURL(t.Context(), FromURLParams{URL: server.URL, Checksum: strings.Repeat("0", 64)})
 	require.ErrorContains(t, err, "failed to verify checksum")
 
-	cache.AllowList = internal.Globs{"https://elsewhere/*"}
+	cache.allowList = internal.Globs{"https://elsewhere/*"}
 	_, err = cache.FromURL(t.Context(), FromURLParams{URL: server.URL})
 	require.True(t, IsDisallowedModuleError(err), "allow-list must be enforced before cache hits: %v", err)
 }
@@ -119,7 +119,7 @@ func TestFromURLBadChecksumIsNotCached(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cache := NewModuleCache(t.TempDir(), nil, nil)
+	cache := NewModuleCache(0, t.TempDir(), nil, nil)
 
 	_, err := cache.FromURL(t.Context(), FromURLParams{URL: server.URL, Checksum: strings.Repeat("0", 64)})
 	require.ErrorContains(t, err, "failed to verify checksum")
@@ -147,11 +147,11 @@ func TestFromURLRejectsConflictingChecksums(t *testing.T) {
 	url := server.URL + "/module_sha256_" + sha + ".wasm"
 
 	// Disallowed URLs report the allow-list error even when the checksums also conflict.
-	restricted := NewModuleCache(t.TempDir(), internal.Globs{"https://elsewhere/*"}, nil)
+	restricted := NewModuleCache(0, t.TempDir(), internal.Globs{"https://elsewhere/*"}, nil)
 	_, err := restricted.FromURL(t.Context(), FromURLParams{URL: url, Checksum: strings.Repeat("0", 64)})
 	require.True(t, IsDisallowedModuleError(err), "allow-list error must take precedence: %v", err)
 
-	cache := NewModuleCache(t.TempDir(), nil, nil)
+	cache := NewModuleCache(0, t.TempDir(), nil, nil)
 
 	_, err = cache.FromURL(t.Context(), FromURLParams{URL: url, Checksum: strings.Repeat("0", 64)})
 	require.ErrorContains(t, err, "does not match the url checksum")
@@ -176,7 +176,7 @@ func TestMaxMemoryVariantsCoexist(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			cache := NewModuleCache(t.TempDir(), nil, nil)
+			cache := NewModuleCache(0, t.TempDir(), nil, nil)
 
 			small, err := get(cache, 16)
 			require.NoError(t, err)

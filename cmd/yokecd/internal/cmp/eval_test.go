@@ -48,7 +48,7 @@ func TestEvalEcho(t *testing.T) {
 	}))
 	defer source.Close()
 
-	mods := cache.NewModuleCache(t.TempDir(), internal.Globs{"http://127.0.0.1*"}, nil)
+	mods := cache.NewModuleCache(0, t.TempDir(), internal.Globs{"http://127.0.0.1*"}, nil)
 
 	modCount := func() (count int) {
 		for range mods.All() {
@@ -131,7 +131,7 @@ func TestEvalCodeSigning(t *testing.T) {
 	}))
 	defer source.Close()
 
-	mods := cache.NewModuleCache(t.TempDir(), nil, xcrypto.PublicKeySet{fingerprint: pub})
+	mods := cache.NewModuleCache(0, t.TempDir(), nil, xcrypto.PublicKeySet{fingerprint: pub})
 
 	_, err = (&Service{ModuleCache: mods}).Eval(t.Context(), ExecuteReq{Path: source.URL, Release: "foo", Namespace: "bar"})
 	require.ErrorContains(t, err, "failed to verify module: module is unsigned")
@@ -152,7 +152,7 @@ func TestEvalLookup(t *testing.T) {
 	client, err := k8s.NewClientFromKubeConfig(home.Kubeconfig)
 	require.NoError(t, err)
 
-	mods := cache.NewModuleCache(t.TempDir(), nil, nil)
+	mods := cache.NewModuleCache(0, t.TempDir(), nil, nil)
 	hostFuncs := host.BuildFunctionMap(client)
 
 	cm, err := client.Clientset.CoreV1().ConfigMaps("default").Create(

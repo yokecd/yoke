@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -36,8 +37,9 @@ func main() {
 }
 
 type YokeCD struct {
-	Resources corev1.ResourceRequirements `json:"resources,omitzero"`
-	CacheFS   string                      `json:"cacheFS,omitzero"`
+	Resources        corev1.ResourceRequirements `json:"resources,omitzero"`
+	CacheFS          string                      `json:"cacheFS,omitzero"`
+	CacheLRUCapacity int                         `json:"CacheLRUCapacity,omitzero"`
 	// raw env passthrough instead of one field per knob; promote a knob to a typed field if it needs validation.
 	Env []corev1.EnvVar `json:"env,omitzero" Description:"extra environment for the yokecd container, e.g. GOMEMLIMIT"`
 }
@@ -122,12 +124,19 @@ func run() error {
 			RunAsNonRoot: new(true),
 			RunAsUser:    ptr.To[int64](999),
 		},
-		Env: []corev1.EnvVar{
-			{
-				Name:  "YOKECD_CACHE_FS",
-				Value: cacheFS,
-			},
-		},
+		Env: func() []corev1.EnvVar {
+			result := []corev1.EnvVar{
+				{Name: "ARGOCD_NAMESPACE", Value: cmp.Or(deployment.Namespace, flight.Namespace())},
+				{Name: "YOKECD_CACHE_FS", Value: cacheFS},
+			}
+			if capacity := cfg.YokeCD.CacheLRUCapacity; capacity != 0 {
+				result = append(result, corev1.EnvVar{Name: "YOKECD_CACHE_LRU_CAPACITY", Value: strconv.Itoa(capacity)})
+			}
+			if len(cfg.ModuleAllowList) > 0 {
+				result = append(result, corev1.EnvVar{Name: "MODULE_ALLOW_LIST", Value: strings.Join(cfg.ModuleAllowList, ",")})
+			}
+			return result
+		}(),
 		LivenessProbe: &corev1.Probe{
 			PeriodSeconds:  10,
 			TimeoutSeconds: 2,
@@ -172,10 +181,6 @@ func run() error {
 				EmptyDir: &corev1.EmptyDirVolumeSource{},
 			},
 		})
-	}
-
-	if len(cfg.ModuleAllowList) > 0 {
-		yokecd.Env = append(yokecd.Env, corev1.EnvVar{Name: "MODULE_ALLOW_LIST", Value: strings.Join(cfg.ModuleAllowList, ",")})
 	}
 
 	if cfg.DockerAuthSecretName != "" {
@@ -240,8 +245,6 @@ func run() error {
 		yokecd.VolumeMounts = append(yokecd.VolumeMounts, mount)
 		yokecd.Env = append(yokecd.Env, corev1.EnvVar{Name: "MODULE_VERIFICATION_KEYS_PATH", Value: path})
 	}
-
-	yokecd.Env = append(yokecd.Env, corev1.EnvVar{Name: "ARGOCD_NAMESPACE", Value: cmp.Or(deployment.Namespace, flight.Namespace())})
 
 	managedEnv := make(map[string]struct{}, len(yokecd.Env))
 	for _, env := range yokecd.Env {

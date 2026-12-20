@@ -33,20 +33,22 @@ type CachedModule struct {
 }
 
 type ModuleCache struct {
+	lru   *LRU[moduleKey, *wasi.Module]
 	mods  *xsync.Map[moduleKey, *CachedModule]
 	paths *xsync.Map[string, *sync.Mutex]
 
 	fsRoot    string
-	AllowList internal.Globs
+	allowList internal.Globs
 	Keys      xcrypto.PublicKeySet
 }
 
-func NewModuleCache(fsRoot string, globs internal.Globs, keys xcrypto.PublicKeySet) *ModuleCache {
+func NewModuleCache(lruCapacity int, fsRoot string, globs internal.Globs, keys xcrypto.PublicKeySet) *ModuleCache {
 	return &ModuleCache{
+		lru:       MakeLRU[moduleKey, *wasi.Module](lruCapacity),
 		mods:      new(xsync.Map[moduleKey, *CachedModule]),
 		paths:     new(xsync.Map[string, *sync.Mutex]),
 		fsRoot:    fsRoot,
-		AllowList: globs,
+		allowList: globs,
 		Keys:      keys,
 	}
 }
@@ -137,7 +139,7 @@ type FromURLParams struct {
 }
 
 func (cache *ModuleCache) ValidateURL(url string) error {
-	if !cache.AllowList.Match(url) {
+	if !cache.allowList.Match(url) {
 		return ErrDisallowedModule(fmt.Sprintf("module %q not allowed", url))
 	}
 	return nil
@@ -186,7 +188,7 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mo
 		}
 	}
 
-	if len(cache.Keys) > 0 && (len(cache.AllowList) == 0 || !cache.AllowList.Match(params.URL)) {
+	if len(cache.Keys) > 0 && (len(cache.allowList) == 0 || !cache.allowList.Match(params.URL)) {
 		if err := xcrypto.VerifyModule(cache.Keys, wasm); err != nil {
 			return nil, fmt.Errorf("failed to verify module: %w", err)
 		}
@@ -202,6 +204,8 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mo
 	if err != nil {
 		return nil, err
 	}
+
+	cache.lru.Insert(key, module)
 
 	cachedMod, _ := cache.mods.Load(moduleKey{id: internal.SHA1HexString(wasm), maxMemoryMib: params.Attrs.MaxMemoryMib})
 	cache.mods.Store(key, cachedMod)
@@ -252,6 +256,9 @@ func (cache ModuleCache) toDisk(url string, wasm []byte) error {
 }
 
 func (cache ModuleCache) pullFromCache(key moduleKey) *wasi.Module {
+	if mod, ok := cache.lru.Find(key); ok && mod != nil {
+		return mod
+	}
 	if cachedMod, _ := cache.mods.Load(key); cachedMod != nil {
 		cachedMod.mutex.RLock()
 		defer cachedMod.mutex.RUnlock()

@@ -19,7 +19,8 @@ type Config struct {
 	ModuleAllowList        internal.Globs
 	ModuleVerificationKeys xcrypto.PublicKeySet
 
-	CacheFS string
+	CacheFS          string
+	CacheLRUCapacity int
 
 	Service atc.ServiceDef
 
@@ -53,6 +54,7 @@ func LoadConfig() (*Config, error) {
 	parser.Var(&cfg.Concurrency, "CONCURRENCY", conf.Default(runtime.GOMAXPROCS(0)))
 	parser.Var(&cfg.Verbose, "VERBOSE")
 	parser.Var(&cfg.CacheFS, "CACHE_FS", conf.Default(os.TempDir()))
+	parser.Var(&cfg.CacheLRUCapacity, "CACHE_LRU_CAPACITY", conf.Default(8))
 	parser.Var(&cfg.ModuleAllowList, "MODULE_ALLOW_LIST")
 	parser.Var(&cfg.DisableCustomReadiness, "DISABLE_CUSTOM_READINESS")
 	parser.Var(&cfg.DockerConfigSecretName, "DOCKER_CONFIG_SECRET_NAME")

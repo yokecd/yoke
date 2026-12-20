@@ -44,7 +44,7 @@ func run() error {
 		return err
 	}
 
-	mods := cache.NewModuleCache(cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys)
+	mods := cache.NewModuleCache(cfg.CacheLRUCapacity, cfg.CacheFS, cfg.ModuleAllowList, cfg.ModuleVerificationKeys)
 
 	if err := os.Remove(cfg.SocketPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("failed to remove stale socket: %w", err)
