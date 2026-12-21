@@ -395,3 +395,29 @@ func waitPending(t *testing.T, cache *ModuleCache) {
 		return cache.loads.flights.Len() == 1
 	}, 5*time.Second, time.Millisecond)
 }
+
+func TestSingleFlightPanicBecomesError(t *testing.T) {
+	var group singleFlightGroup[string, int]
+	started, proceed := make(chan struct{}), make(chan struct{})
+	leaderErr, waiterErr := make(chan error, 1), make(chan error, 1)
+
+	go func() {
+		_, err := group.Do(t.Context(), "boom", func(context.Context, string) (int, error) {
+			close(started)
+			<-proceed
+			panic("unexpected failure")
+		})
+		leaderErr <- err
+	}()
+	<-started
+
+	go func() {
+		_, err := group.Do(t.Context(), "boom", func(context.Context, string) (int, error) { return 42, nil })
+		waiterErr <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(proceed)
+
+	require.ErrorContains(t, <-leaderErr, "singleflight panicked: unexpected failure")
+	require.ErrorContains(t, <-waiterErr, "singleflight panicked: unexpected failure")
+}

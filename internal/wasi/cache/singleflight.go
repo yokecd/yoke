@@ -3,18 +3,24 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/davidmdm/x/xsync"
 )
 
-type singleFlightGroup[T any] struct {
-	flights xsync.Map[string, func() (T, error)]
+type singleFlightGroup[K comparable, T any] struct {
+	flights xsync.Map[K, func() (T, error)]
 }
 
-func (group *singleFlightGroup[T]) Do(ctx context.Context, key string, fn func(ctx context.Context, key string) (T, error)) (value T, err error) {
-	fetch, loaded := group.flights.LoadOrStore(key, sync.OnceValues(func() (T, error) {
+func (group *singleFlightGroup[K, T]) Do(ctx context.Context, key K, fn func(ctx context.Context, key K) (T, error)) (value T, err error) {
+	fetch, loaded := group.flights.LoadOrStore(key, sync.OnceValues(func() (value T, err error) {
 		defer group.flights.Delete(key)
+		defer func() {
+			if e := recover(); e != nil {
+				err = fmt.Errorf("singleflight panicked: %v", e)
+			}
+		}()
 		return fn(ctx, key)
 	}))
 
