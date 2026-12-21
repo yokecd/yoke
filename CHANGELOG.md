@@ -4,7 +4,76 @@
 > This project has not reached v1.0.0 and as such provides no backwards compatibility guarantees between versions.
 > Pre v1.0.0 minor bumps will repesent breaking changes.
 
-## (2026-10-21) atc/v0.21.3 - atc-installer/v0.20.1 - latest - v0.22.3 - yokecd/v0.21.3 - yokecd-installer/v0.21.1
+## (2026-12-21) atc/v0.23.0 - atc-installer/v0.22.0 - latest - v0.24.0 - yokecd/v0.23.0 - yokecd-installer/v0.23.0
+
+> [!CAUTION]
+> This version contains breaking changes, and is not expected to be compatible with previous versions
+
+<details>
+<summary>16 commits</summary>
+
+- wasi/cache: coalesce staggered FromURL misses, recover singleflight panics, buffer toDisk ([3b5349d](https://github.com/yokecd/yoke/commit/3b5349d86c5af40ca8b23f697485914f53e8db7f))
+- internal/wasi/cache: refactor singleflight impl and break load, write, and compilation of wasm into different singleflight groups ([2b345d1](https://github.com/yokecd/yoke/commit/2b345d1fffa3ee4be2bb4852f6dd09f3afb351ab))
+- internal: preserve io.ReadAll error in Gunzip ([2411797](https://github.com/yokecd/yoke/commit/24117974700d7f83f50989a935ed5da8304d66d2))
+- wasi/cache: replace per-entry locks with context-aware singleflight ([c7e90e7](https://github.com/yokecd/yoke/commit/c7e90e75ef99e1c1ab36d09e1b11c6a9053f605a))
+- internal/wasi/cache: only use sha1 as key to cache to avoid losing half of the lru capacity ([7665c5b](https://github.com/yokecd/yoke/commit/7665c5bba8a0c833579b822a451ea11b545638d2))
+- wasi/cache: fix LRU data races, FromSource pinning, and weak-pool promotion ([cccf6c3](https://github.com/yokecd/yoke/commit/cccf6c3675828248121772ac7e88545bf053cdf8))
+- wasi/cache: add an lru cache on top of weak pointer pool ([5d3741d](https://github.com/yokecd/yoke/commit/5d3741d37a99c66b51b8ce72b652fd7c7dcf4524))
+- wasi/cache: key cached modules by (id, maxMemoryMib) to prevent clobbering ([258d2ff](https://github.com/yokecd/yoke/commit/258d2ff2ea56f9ab15f092143b80bdabb3aadd4a))
+- internal/wasi/cache: refactor user provided checksums against cache hits ([eeedf45](https://github.com/yokecd/yoke/commit/eeedf4593a6db9c27c418807a63d3d34c0c09e68))
+- wasi/cache: enforce allow-list and verify checksum on FromURL cache hits ([4b0a785](https://github.com/yokecd/yoke/commit/4b0a7856a149b8351f695ea517b11a45d3b0b4b5))
+- internal: refactor gunzip callsites and remove wasm size limitation from read ([cb0c440](https://github.com/yokecd/yoke/commit/cb0c440f53526858e3a20df7a4439e6c7dafd8bb))
+- pkg/yoke: cap inflated wasm on download and oci pull, not just the disk cache ([404678a](https://github.com/yokecd/yoke/commit/404678af9f3a17e59b0e979ee4fc1ed76da556af))
+- wasi/cache: atomic disk writes, skip disk hit rewrite, corrupt refetch, bounded gunzip ([00110c4](https://github.com/yokecd/yoke/commit/00110c46d1de009875ccf3cdc19a35d6b192a65d))
+- cmd/yokecd: refactor gRPC service to use connect-go with simpler manifest generation logic ([d7dbbae](https://github.com/yokecd/yoke/commit/d7dbbae1f29d962c271265e4ff3b325ccc62269f))
+- yokecd: breaking change: remove -svr and argocd-cmp-server CLI mode ([f0c9286](https://github.com/yokecd/yoke/commit/f0c92863717fec0a296141e8b1d4413db1a8eb90))
+- yokecd: add native ArgoCD CMP server (yokecd -cmp) ([8e906ef](https://github.com/yokecd/yoke/commit/8e906efcb2b4d7ba01355310f1b3762258525213))
+
+</details>
+
+## (2026-12-08) atc-installer/v0.21.3 - atc/v0.22.3 - v0.23.3 - yokecd-installer/v0.22.3 - yokecd/v0.22.3
+
+- pkg/k8s/ctrl: add syncCache apis on entry and controller instance ([60892cc](https://github.com/yokecd/yoke/commit/60892cc6fb5dbea908e5ee51a32291a696444100))
+- atc: validate override urls against allow-list and match CRs for admission via equivalence ([7992153](https://github.com/yokecd/yoke/commit/79921535cbdd15bccde9e35f39c76b767dbd7118))
+
+## (2026-12-03) atc-installer/v0.21.2 - atc/v0.22.2 - v0.23.2 - yokecd-installer/v0.22.2 - yokecd/v0.22.2
+
+- pkg/openapi: support interface values in schemas as untyped x-preserve-unknown-fields ([68779d1](https://github.com/yokecd/yoke/commit/68779d1975244570b98d0c682ddb4b8dfdc32e82))
+
+## (2026-11-30) atc-installer/v0.21.1 - atc/v0.22.1 - v0.23.1 - yokecd-installer/v0.22.1 - yokecd/v0.22.1
+
+- pkg/yoke: validate namespsace as well as name to avoid path attacks on fs exports ([4b95f0c](https://github.com/yokecd/yoke/commit/4b95f0cbf54ba6b36b530b5b6ee5ad6155407d8c))
+
+## (2026-11-22) atc-installer/v0.21.0 - atc/v0.22.0 - v0.23.0 - yokecd-installer/v0.22.0 - yokecd/v0.22.0
+
+> [!CAUTION]
+> This version contains breaking changes, and is not expected to be compatible with previous versions
+
+- yoke/takeoff: breaking change: validate resource names as valid dns-subdomains ([e9f44ed](https://github.com/yokecd/yoke/commit/e9f44ed04ebaf1c83383ec543508126b78c448bf))
+
+## (2026-11-18) atc-installer/v0.20.4 - atc/v0.21.8 - v0.22.8 - yokecd/v0.21.6
+
+- internal/k8s: add PersistentVolumeClaim readiness support ([79330fb](https://github.com/yokecd/yoke/commit/79330fb515b72d616e4e85bab98e7401c945704f))
+- internal/k8s: add PersistentVolume readiness support ([9a04f0f](https://github.com/yokecd/yoke/commit/9a04f0f2c5151dbceac1a5bcbee868bd0dd1ace2))
+
+## (2026-11-13) atc/v0.21.7 - v0.22.7
+
+- pkg/k8s/ctrl: remove initial default log on all controller loops and replace with startTime attribute ([2adf510](https://github.com/yokecd/yoke/commit/2adf51010d4f6f22eae57b959b625b27c90db072))
+- pkg/k8s/ctrl: add AddLoggingAttributes api for supplementing logging context ([c3859b6](https://github.com/yokecd/yoke/commit/c3859b6205b96a5f8183d1b6344ca1bccde55e29))
+
+## (2026-11-10) atc/v0.21.6 - v0.22.6
+
+- pkg/k8s/controller: embed ctrl.Funcs in ctrl.Entry for code ergonomics ([c8fd6e5](https://github.com/yokecd/yoke/commit/c8fd6e574e3558df944f78cb164ab9cd61812fa4))
+
+## (2026-11-09) atc-installer/v0.20.3 - atc/v0.21.5 - v0.22.5 - yokecd-installer/v0.21.2 - yokecd/v0.21.5
+
+- internal/wasi: support C-style malloc signature guest export ([6d06638](https://github.com/yokecd/yoke/commit/6d06638e669db834202bbd12ee3f2a5af1ca8774))
+
+## (2026-10-26) atc-installer/v0.20.2 - atc/v0.21.4 - v0.22.4 - yokecd/v0.21.4
+
+- internal/k8s: fix dynamic resource interface namespace resolution for malformed resources ([5106ecf](https://github.com/yokecd/yoke/commit/5106ecf70a649ba3e0885334210b9702f7e77dd9))
+
+## (2026-10-21) atc-installer/v0.20.1 - atc/v0.21.3 - v0.22.3 - yokecd-installer/v0.21.1 - yokecd/v0.21.3
 
 - pkg/yoke: schematics use absolute path when calculating parent directory for temporary module ([4dde655](https://github.com/yokecd/yoke/commit/4dde655d22e9e0537d970835ae6dd4330a35a7d8))
 - cmd/internal/releaser: use yoke sdk for setting schematics ([6592ad7](https://github.com/yokecd/yoke/commit/6592ad70bbe05c0f6f63345d42c6bf86e0aa1050))
