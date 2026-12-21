@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"compress/gzip"
@@ -26,8 +27,11 @@ type moduleKey struct {
 	maxMemoryMib uint32
 }
 
-func (key moduleKey) String() string {
-	return fmt.Sprintf("%s/%d", key.id, key.maxMemoryMib)
+type urlFlightKey struct {
+	url          string
+	checksum     string
+	insecure     bool
+	maxMemoryMib uint32
 }
 
 type ModuleAttrs struct {
@@ -45,9 +49,10 @@ type ModuleCache struct {
 	mods *xsync.Map[moduleKey, weak.Pointer[wasi.Module]]
 	shas *xsync.Map[string, string]
 
-	loads    *singleFlightGroup[loadResult]
-	writes   *singleFlightGroup[struct{}]
-	compiles *singleFlightGroup[*wasi.Module]
+	loads    *singleFlightGroup[string, loadResult]
+	writes   *singleFlightGroup[string, struct{}]
+	compiles *singleFlightGroup[moduleKey, *wasi.Module]
+	modules  *singleFlightGroup[urlFlightKey, *wasi.Module]
 
 	fsRoot    string
 	allowList internal.Globs
@@ -59,9 +64,10 @@ func NewModuleCache(lruCapacity int, fsRoot string, globs internal.Globs, keys x
 		lru:       MakeLRU[moduleKey, *wasi.Module](lruCapacity),
 		mods:      new(xsync.Map[moduleKey, weak.Pointer[wasi.Module]]),
 		shas:      new(xsync.Map[string, string]),
-		loads:     new(singleFlightGroup[loadResult]),
-		compiles:  new(singleFlightGroup[*wasi.Module]),
-		writes:    new(singleFlightGroup[struct{}]),
+		loads:     new(singleFlightGroup[string, loadResult]),
+		compiles:  new(singleFlightGroup[moduleKey, *wasi.Module]),
+		writes:    new(singleFlightGroup[string, struct{}]),
+		modules:   new(singleFlightGroup[urlFlightKey, *wasi.Module]),
 		fsRoot:    fsRoot,
 		allowList: globs,
 		keys:      keys,
@@ -104,7 +110,7 @@ func (cache *ModuleCache) FromSource(ctx context.Context, wasm []byte, attrs Mod
 // fromSource compiles wasm into the weak pool under key without pinning it in the lru.
 // Callers are responsible for inserting the module into the lru.
 func (cache *ModuleCache) fromSource(ctx context.Context, modKey moduleKey, wasm []byte, attrs ModuleAttrs) (*wasi.Module, error) {
-	return cache.compiles.Do(ctx, modKey.String(), func(ctx context.Context, key string) (*wasi.Module, error) {
+	return cache.compiles.Do(ctx, modKey, func(ctx context.Context, key moduleKey) (*wasi.Module, error) {
 		if ptr, ok := cache.mods.Load(modKey); ok {
 			if instance := ptr.Value(); instance != nil {
 				return instance, nil
@@ -193,6 +199,24 @@ func (cache *ModuleCache) FromURL(ctx context.Context, params FromURLParams) (mo
 		}
 	}
 
+	flightKey := urlFlightKey{
+		url:          params.URL,
+		checksum:     params.Checksum,
+		insecure:     params.Insecure,
+		maxMemoryMib: params.Attrs.MaxMemoryMib,
+	}
+	return cache.modules.Do(ctx, flightKey, func(ctx context.Context, _ urlFlightKey) (*wasi.Module, error) {
+		return cache.fromURL(ctx, params)
+	})
+}
+
+func (cache *ModuleCache) fromURL(ctx context.Context, params FromURLParams) (*wasi.Module, error) {
+	if sha1, ok := cache.shas.Load(params.URL); ok {
+		if mod := cache.pullFromCache(moduleKey{id: sha1, maxMemoryMib: params.Attrs.MaxMemoryMib}); mod != nil {
+			return mod, nil
+		}
+	}
+
 	loadResult, err := cache.loads.Do(ctx, params.URL, func(ctx context.Context, url string) (loadResult, error) {
 		return cache.loadWasm(ctx, url, params.Insecure)
 	})
@@ -245,15 +269,22 @@ func (cache *ModuleCache) toDisk(url string, wasm []byte) error {
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
 	}
-	defer os.Remove(tmp.Name())
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	}()
 
-	gw := gzip.NewWriter(tmp)
+	bw := bufio.NewWriterSize(tmp, 64<<10)
+	gw := gzip.NewWriter(bw)
 
 	if _, err := gw.Write(wasm); err != nil {
 		return fmt.Errorf("failed to gzip wasm data: %w", err)
 	}
 	if err := gw.Close(); err != nil {
 		return fmt.Errorf("failed to close gzip writer: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("failed to flush gzip buffer: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("failed to close temporary wasm cache destination: %w", err)
