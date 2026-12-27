@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
-	"strings"
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -14,7 +13,6 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -392,20 +390,4 @@ func (atc atc) Reconcile(ctx context.Context, event ctrl.Event) (result ctrl.Res
 	airwayStatus(metav1.ConditionTrue, "Ready", "Flight-Controller launched")
 
 	return ctrl.Result{}, nil
-}
-
-func ReleaseName(resource *unstructured.Unstructured) string {
-	gvk := resource.GroupVersionKind()
-	elems := []string{
-		gvk.Group,
-		gvk.Kind,
-	}
-
-	if ns := resource.GetNamespace(); ns != "" {
-		elems = append(elems, ns)
-	}
-
-	elems = append(elems, resource.GetName())
-
-	return strings.Join(elems, ".")
 }

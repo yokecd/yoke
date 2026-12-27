@@ -8,7 +8,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/yokecd/yoke/internal"
-	"github.com/yokecd/yoke/internal/atc"
 )
 
 type GetFlightListResult *unstructured.UnstructuredList
@@ -69,7 +68,7 @@ func MakeFlightListView(title string, refresh *RefreshConfig, dim tea.WindowSize
 						return ExecMsg(func(cmds Commands) tea.Cmd {
 							name := resource.GetName()
 							if namespace := resource.GetNamespace(); namespace != "" {
-								name = atc.ReleaseName(&resource)
+								name = internal.ResourceRef(&resource)
 							}
 							return cmds.GetRevisionResources(name, resource.GetNamespace())
 						})

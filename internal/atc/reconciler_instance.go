@@ -185,7 +185,7 @@ func (atc atc) InstanceReconciler(params InstanceReconcilerParams) ctrl.Funcs {
 			setReadyCondition(metav1.ConditionFalse, "Terminating", "Mayday: Flight is being removed")
 
 			if err := yoke.FromK8Client(client).Mayday(ctx, yoke.MaydayParams{
-				Release:   ReleaseName(resource),
+				Release:   internal.ResourceRef(resource),
 				Namespace: event.Namespace,
 				PruneOpts: k8s.PruneOpts{
 					RemoveCRDs:       params.Airway.Spec.Prune.CRDs,
@@ -232,7 +232,7 @@ func (atc atc) InstanceReconciler(params InstanceReconcilerParams) ctrl.Funcs {
 
 		commander := yoke.FromK8Client(client)
 
-		release := ReleaseName(resource)
+		release := internal.ResourceRef(resource)
 
 		var identity *unstructured.Unstructured
 
